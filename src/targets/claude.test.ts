@@ -1,9 +1,10 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { spawnSync } from "child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pathToFileURL } from "url";
+import { stripVTControlCharacters } from "util";
 
 import type { McpConfig, Skill } from "../config";
 import { installClaude } from "./claude";
@@ -372,5 +373,169 @@ describe("installClaude global", () => {
     expect(again.status).toBe(0);
     expect(existsSync(join(commandsDir, "my-command.md"))).toBe(true);
     expect(existsSync(join(commandsDir, "proto.md"))).toBe(false);
+  });
+});
+
+// --- global MCPs across extra Claude profiles (state's `claudeProfiles`) ---
+
+function readJson(path: string): { mcpServers: Record<string, Record<string, unknown>>; [key: string]: unknown } {
+  return JSON.parse(readFileSync(path, "utf-8"));
+}
+
+function listFiles(dir: string, prefix = ""): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? listFiles(join(dir, e.name), `${prefix}${e.name}/`) : [`${prefix}${e.name}`],
+  );
+}
+
+// Every file under a temp HOME except Bun's own `.bun/`, where the subprocess's Bun
+// may write its transpiler cache (it does on CI) — never a file AI Kit writes.
+function filesWrittenUnder(home: string): string[] {
+  return listFiles(home).filter((path) => !path.startsWith(".bun/"));
+}
+
+describe("installClaude global MCPs with Claude profiles", () => {
+  const claudeUrl = pathToFileURL(join(import.meta.dir, "claude.ts")).href;
+
+  let homeDir: string;
+  let outsideDir: string;
+
+  beforeEach(() => {
+    homeDir = mkdtempSync(join(tmpdir(), "ai-kit-home-"));
+    outsideDir = mkdtempSync(join(tmpdir(), "ai-kit-profile-"));
+  });
+
+  afterEach(() => {
+    rmSync(homeDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  const mcps: McpConfig[] = [
+    { name: "alpha", description: "", config: { command: "npx", args: ["-y", "@test/alpha"] }, path: "" },
+    { name: "beta", description: "", config: { url: "https://mcp.example.com/beta" }, path: "" },
+  ];
+
+  function setProfiles(profiles: string[] | undefined): void {
+    const state: Record<string, unknown> = { installations: [] };
+    if (profiles !== undefined) {
+      state.claudeProfiles = profiles;
+    }
+    mkdirSync(join(homeDir, ".ai-kit"), { recursive: true });
+    writeFileSync(join(homeDir, ".ai-kit", "state.json"), JSON.stringify(state, null, 2) + "\n");
+  }
+
+  // Runs the public installer in a subprocess whose HOME is the temp dir, and
+  // returns its stdout with ANSI colour codes stripped, one entry per line.
+  function runInstall(installed: McpConfig[] = mcps): string[] {
+    const script = `
+      import { installClaude } from ${JSON.stringify(claudeUrl)};
+      installClaude([], ${JSON.stringify(installed)}, true, ${JSON.stringify(homeDir)});
+    `;
+    const result = spawnSync(process.execPath, ["-e", script], {
+      env: { ...process.env, HOME: homeDir },
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(0);
+    return stripVTControlCharacters(result.stdout).trimEnd().split("\n");
+  }
+
+  const expectedHomeJson =
+    '{\n  "numStartups": 3,\n  "mcpServers": {\n    "hand": {\n      "command": "echo"\n    },\n' +
+    '    "alpha": {\n      "type": "stdio",\n      "command": "npx",\n      "args": [\n        "-y",\n        "@test/alpha"\n      ]\n    },\n' +
+    '    "beta": {\n      "type": "http",\n      "url": "https://mcp.example.com/beta"\n    }\n  }\n}\n';
+
+  for (const [label, profiles] of [
+    ["absent", undefined],
+    ["empty", []],
+  ] as const) {
+    test(`with claudeProfiles ${label}, writes only ~/.claude.json, exactly as before`, () => {
+      setProfiles(profiles === undefined ? undefined : [...profiles]);
+      writeFileSync(
+        join(homeDir, ".claude.json"),
+        JSON.stringify({ numStartups: 3, mcpServers: { hand: { command: "echo" } } }),
+      );
+
+      const lines = runInstall();
+
+      expect(readFileSync(join(homeDir, ".claude.json"), "utf-8")).toBe(expectedHomeJson);
+      expect(lines).toEqual(["✓ Installed MCP alpha → ~/.claude.json", "✓ Installed MCP beta → ~/.claude.json"]);
+      expect(filesWrittenUnder(homeDir).toSorted()).toEqual([".ai-kit/state.json", ".claude.json"]);
+    });
+  }
+
+  test("merges into ~/.claude.json and every listed profile, keeping their other keys and servers", () => {
+    const inside = join(homeDir, ".claude-work");
+    mkdirSync(inside);
+    writeFileSync(
+      join(inside, ".claude.json"),
+      JSON.stringify({
+        oauthAccount: { id: "w" },
+        mcpServers: { "work-only": { command: "work" }, alpha: { command: "old", enabled: false } },
+      }),
+    );
+    setProfiles([inside, outsideDir]);
+
+    const lines = runInstall();
+
+    const home = readJson(join(homeDir, ".claude.json"));
+    expect(Object.keys(home.mcpServers)).toEqual(["alpha", "beta"]);
+
+    const work = readJson(join(inside, ".claude.json"));
+    expect(work.oauthAccount).toEqual({ id: "w" });
+    expect(work.mcpServers["work-only"]).toEqual({ command: "work" });
+    expect(work.mcpServers.alpha).toEqual({
+      type: "stdio",
+      command: "npx",
+      args: ["-y", "@test/alpha"],
+      enabled: false,
+    });
+    expect(work.mcpServers.beta).toEqual({ url: "https://mcp.example.com/beta", type: "http" });
+
+    // A listed dir with no .claude.json yet gets one, as ~/.claude.json does.
+    const outside = readJson(join(outsideDir, ".claude.json"));
+    expect(outside.mcpServers.alpha.command).toBe("npx");
+    expect(outside.mcpServers.beta.type).toBe("http");
+
+    expect(lines).toEqual([
+      "✓ Installed MCP alpha → ~/.claude.json",
+      "✓ Installed MCP beta → ~/.claude.json",
+      "✓ Installed MCP alpha → ~/.claude-work/.claude.json",
+      "✓ Installed MCP beta → ~/.claude-work/.claude.json",
+      `✓ Installed MCP alpha → ${outsideDir}/.claude.json`,
+      `✓ Installed MCP beta → ${outsideDir}/.claude.json`,
+    ]);
+  });
+
+  test("a listed dir that doesn't exist warns, is skipped, and is not created", () => {
+    const missing = join(homeDir, ".claude-gone");
+    setProfiles([missing, outsideDir]);
+
+    const lines = runInstall();
+
+    expect(existsSync(missing)).toBe(false);
+    expect(lines).toContain("⚠ Claude profile ~/.claude-gone does not exist — skipped");
+    expect(readJson(join(outsideDir, ".claude.json")).mcpServers.alpha).toBeDefined();
+    expect(readJson(join(homeDir, ".claude.json")).mcpServers.alpha).toBeDefined();
+  });
+
+  test("a missing listed dir is reported even when the install publishes no MCPs", () => {
+    setProfiles([join(homeDir, ".claude-gone")]);
+
+    expect(runInstall([])).toEqual(["⚠ Claude profile ~/.claude-gone does not exist — skipped"]);
+  });
+
+  test("with no MCPs and no profiles set, an install prints and writes nothing", () => {
+    setProfiles(undefined);
+
+    expect(runInstall([])).toEqual([""]);
+    expect(filesWrittenUnder(homeDir)).toEqual([".ai-kit/state.json"]);
+  });
+
+  test("a listed path equal to the home dir is skipped silently", () => {
+    setProfiles([homeDir]);
+
+    const lines = runInstall();
+
+    expect(lines).toEqual(["✓ Installed MCP alpha → ~/.claude.json", "✓ Installed MCP beta → ~/.claude.json"]);
   });
 });

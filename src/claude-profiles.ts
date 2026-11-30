@@ -1,0 +1,101 @@
+import { existsSync, statSync } from "fs";
+import { homedir } from "os";
+import { resolve } from "path";
+
+import { log } from "./log";
+import { readClaudeProfilesFrom, saveClaudeProfilesTo, STATE_PATH, statePathFor } from "./state";
+
+/** Resolve a profile dir argument to an absolute path: `~` and `~/…` against `home`, anything else against `cwd`. */
+export function resolveProfileDir(raw: string, home: string, cwd: string): string {
+  if (raw === "~") {
+    return resolve(home);
+  }
+  if (raw.startsWith("~/")) {
+    // Every leading slash goes, or `~//tmp` would resolve to `/tmp`.
+    return resolve(home, raw.slice(1).replace(/^\/+/, ""));
+  }
+  return resolve(cwd, raw);
+}
+
+function isDir(path: string): boolean {
+  return existsSync(path) && statSync(path).isDirectory();
+}
+
+/** `path` with a leading `home` shown as `~`, for log lines. */
+export function tildePath(path: string, home: string): string {
+  if (path === home) {
+    return "~";
+  }
+  return path.startsWith(home + "/") ? "~" + path.slice(home.length) : path;
+}
+
+/**
+ * The extra Claude profile dirs whose `.claude.json` a global install manages
+ * beside `<home>/.claude.json`: the listed dirs from `home`'s state, minus `home`
+ * itself (already the default destination). A listed dir that doesn't exist is
+ * skipped — with a warning when `warnMissing` — and never created.
+ */
+export function claudeProfileDirs(home: string, warnMissing: boolean): string[] {
+  const dirs: string[] = [];
+  for (const dir of new Set(readClaudeProfilesFrom(statePathFor(home)))) {
+    if (resolve(dir) === resolve(home)) {
+      continue;
+    }
+    if (!isDir(dir)) {
+      if (warnMissing) {
+        log.warn(`Claude profile ${tildePath(dir, home)} does not exist — skipped`);
+      }
+      continue;
+    }
+    dirs.push(dir);
+  }
+  return dirs;
+}
+
+export interface ConfigProfilesOptions {
+  clear?: boolean;
+  statePath?: string;
+  home?: string;
+  cwd?: string;
+}
+
+/**
+ * `ai-kit config profiles [dir…] [--clear]`. With dirs, replace the stored list
+ * (absolute, de-duplicated, order kept); with `--clear`, empty it; with neither,
+ * print it one path per line.
+ */
+export function configProfiles(dirs: string[], options: ConfigProfilesOptions = {}): void {
+  const statePath = options.statePath ?? STATE_PATH;
+  const home = options.home ?? homedir();
+  const cwd = options.cwd ?? process.cwd();
+
+  if (options.clear) {
+    if (dirs.length > 0) {
+      throw new Error("ai-kit config profiles --clear takes no directories");
+    }
+    saveClaudeProfilesTo(statePath, []);
+    log.success("Claude profiles cleared");
+    return;
+  }
+
+  if (dirs.length === 0) {
+    const stored = readClaudeProfilesFrom(statePath);
+    if (stored.length === 0) {
+      log.info("No Claude profiles set — a global install writes MCPs to ~/.claude.json only");
+      return;
+    }
+    for (const dir of stored) {
+      console.log(dir);
+    }
+    return;
+  }
+
+  const resolved = [...new Set(dirs.map((d) => resolveProfileDir(d, home, cwd)))];
+  saveClaudeProfilesTo(statePath, resolved);
+  for (const dir of resolved) {
+    if (!isDir(dir)) {
+      log.warn(`${dir} does not exist — install skips it until it does`);
+    }
+  }
+  log.success(`Claude profiles set: ${resolved.join(", ")}`);
+}

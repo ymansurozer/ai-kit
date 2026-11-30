@@ -30,7 +30,7 @@ bun link              # link ai-kit as global CLI command
 **Install targets (`src/targets/`):**
 
 - Each target exports `install<Target>(skills, mcps, global, cwd)`
-- `claude.ts` — per-repo: `.agents/skills/` + `.mcp.json`; global: `~/.claude/skills/<name>/` (native personal Agent Skills) + `~/.claude.json`. A global install also prunes leftovers from the old `~/.claude/commands/` layout for the skills in the run
+- `claude.ts` — per-repo: `.agents/skills/` + `.mcp.json`; global: `~/.claude/skills/<name>/` (native personal Agent Skills) + `~/.claude.json`, plus `<dir>/.claude.json` for each extra Claude profile dir (a `CLAUDE_CONFIG_DIR`) that `claudeProfileDirs` (`src/claude-profiles.ts`) returns from state's `claudeProfiles` — this installer and the MCP prune in `src/prune.ts` both call it. A listed dir that doesn't exist is skipped with a warning, never created; a dir dropped from the list keeps the servers last written to it. A global install also prunes leftovers from the old `~/.claude/commands/` layout for the skills in the run
 - `codex.ts` — per-repo: `.agents/skills/` + `.codex/config.toml`; global: `~/.agents/skills/` + `~/.codex/config.toml`
 - `opencode.ts` — per-repo: `.opencode/skills/` + `opencode.json`; global: `~/.config/opencode/skills/` + `~/.config/opencode/opencode.json`
 - `pi.ts` — `.agents/skills/` for both per-repo and global installs, skills only, no MCP support
@@ -47,7 +47,7 @@ bun link              # link ai-kit as global CLI command
 - `src/config-capture.ts` — the reverse direction: copies tracked ∪ curated files from a config root into the base tree, strips AI Kit-rendered MCP sections, and warns on `${VAR}` replacement and overlay-contributed values. For a file with machine-owned keys, `restoreOwnedKeys` swaps `spliceOwnedKeys`'s sides so the captured copy keeps the repo's own value (or absence) for each owned key — a machine's value for one never crosses into the repo; an unparseable side skips the file entirely rather than capturing it raw.
 - `src/machine.ts` — `resolveMachineFrom` returns the overlay machine name (state override, else normalized hostname); backs `ai-kit config machine [name]`.
 
-**State (`src/state.ts`):** Tracks all installations in `~/.ai-kit/state.json` keyed by `(target, global, path)`. Enables `ai-kit sync` to re-install everywhere. Installations also carry a `configFiles` per-destination content-hash map (drives config drift detection), and state gains a top-level machine-name override for overlay selection. Older state files lack these fields — no migration needed; the first config-aware install populates them.
+**State (`src/state.ts`):** Tracks all installations in `~/.ai-kit/state.json` keyed by `(target, global, path)`. Enables `ai-kit sync` to re-install everywhere. Installations also carry a `configFiles` per-destination content-hash map (drives config drift detection), and state also holds two top-level settings: a machine-name override for overlay selection (`ai-kit config machine`) and `claudeProfiles`, the absolute paths of extra Claude profile dirs (`ai-kit config profiles` prints the list; dir arguments replace it; `--clear` removes it). Older state files lack these fields — no migration needed: the first config-aware install populates `configFiles`, and each setting stays absent until its command sets it.
 
 **External skills (`src/fetch-skill.ts`):** Uses `bunx skills add` (Vercel skills CLI) in a temp dir, copies result to `skills/<name>/`, writes `source.json` alongside.
 
