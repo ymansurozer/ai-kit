@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
 import { add } from "./add";
+import { configProfiles } from "./claude-profiles";
 import { configCapture } from "./config-capture";
 import { configInstall } from "./config-install";
 import { install } from "./install";
@@ -76,6 +77,7 @@ function showHelp(): void {
     ai-kit config install [target] [--force]  Install harness config to a target (global; default all)
     ai-kit config capture [target] [--file p] Copy live machine config into the repo tree for git-diff review
     ai-kit config machine [name]              Set this machine's overlay name, or print the effective name
+    ai-kit config profiles [dir…] [--clear]   Set extra Claude profile dirs that get global MCPs, or print them
     ai-kit list                               List available skills and MCPs
     ai-kit sync                               Re-sync all tracked installations
     ai-kit watch                              Watch the repo and auto-sync on new commits
@@ -100,6 +102,7 @@ function showHelp(): void {
     --skill <upstream-name>     Upstream skill name when it differs from the local name (skill add)
     --interval <seconds>        Poll interval for watch, in seconds (default 45)
     --file <relative-path>      Capture one path relative to the config root (config capture; requires a target)
+    --clear                     Empty the Claude profile list (config profiles)
 
   Examples:
     ai-kit install claude
@@ -114,6 +117,7 @@ function showHelp(): void {
     ai-kit config capture
     ai-kit config install --force
     ai-kit config machine
+    ai-kit config profiles ~/.claude-work ~/.claude-personal
     ai-kit sync
 `);
 }
@@ -163,8 +167,13 @@ if (import.meta.main) {
           warnUnknownFlags(flags, []);
           rejectStrayPositionals(rest);
           configMachine(target);
+        } else if (verb === "profiles") {
+          warnUnknownFlags(flags, ["clear"]);
+          configProfiles(positionals.slice(1), { clear: flags.clear === true });
         } else {
-          log.error(`Unknown command: ai-kit config ${verb ?? ""}`.trim() + ". Available: install, capture, machine");
+          log.error(
+            `Unknown command: ai-kit config ${verb ?? ""}`.trim() + ". Available: install, capture, machine, profiles",
+          );
           showHelp();
           process.exit(1);
         }

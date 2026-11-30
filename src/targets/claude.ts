@@ -2,6 +2,7 @@ import { existsSync, writeFileSync, readdirSync, rmSync } from "fs";
 import { homedir } from "os";
 import { join, dirname } from "path";
 
+import { claudeProfileDirs, tildePath } from "../claude-profiles";
 import type { Skill, McpConfig } from "../config";
 import { parseJsonContent, readJsonFile } from "../json";
 import { log } from "../log";
@@ -13,7 +14,7 @@ export function installClaude(skills: Skill[], mcps: McpConfig[], global: boolea
   if (global) {
     installSkillsToDir(skills, join(configRootFor("claude", homedir()), "skills"), "~/.claude/skills");
     cleanupOldCommandLayout(skills);
-    installMcpsGlobal(mcps);
+    installMcpsGlobal(mcps, homedir());
   } else {
     installSkillsToDir(skills, join(cwd, ".agents", "skills"), ".agents/skills");
     installMcpsLocal(mcps, cwd);
@@ -61,12 +62,19 @@ function installMcpsLocal(mcps: McpConfig[], cwd: string): void {
   if (mcps.length === 0) {
     return;
   }
+  mergeMcpsIntoFile(mcps, join(cwd, ".mcp.json"), ".mcp.json");
+}
 
-  const mcpJsonPath = join(cwd, ".mcp.json");
+/**
+ * Merge `mcps` into the top-level `mcpServers` of a Claude MCP file, creating the
+ * file when absent: AI Kit's servers are added or updated, every other server and
+ * top-level key kept. `label` is the destination as the log lines show it.
+ */
+function mergeMcpsIntoFile(mcps: McpConfig[], path: string, label: string): void {
   let existing: Record<string, unknown> = {};
 
-  if (existsSync(mcpJsonPath)) {
-    existing = readJsonFile(mcpJsonPath) as Record<string, unknown>;
+  if (existsSync(path)) {
+    existing = readJsonFile(path) as Record<string, unknown>;
   }
 
   if (!existing.mcpServers) {
@@ -84,10 +92,10 @@ function installMcpsLocal(mcps: McpConfig[], cwd: string): void {
       "url",
       "headers",
     ]);
-    log.success(`Installed MCP ${mcp.name} → .mcp.json`);
+    log.success(`Installed MCP ${mcp.name} → ${label}`);
   }
 
-  writeFileSync(mcpJsonPath, JSON.stringify(existing, null, 2) + "\n");
+  writeFileSync(path, JSON.stringify(existing, null, 2) + "\n");
 }
 
 /**
@@ -113,35 +121,16 @@ export function stripClaudeMcpEntries(content: string, names: string[], sourcePa
   return JSON.stringify(parsed, null, 2) + "\n";
 }
 
-function installMcpsGlobal(mcps: McpConfig[]): void {
+/**
+ * Merge `mcps` into `<home>/.claude.json` and into the `.claude.json` of each
+ * extra Claude profile dir listed in `home`'s state (see `claudeProfileDirs`).
+ */
+export function installMcpsGlobal(mcps: McpConfig[], home: string): void {
   if (mcps.length === 0) {
     return;
   }
-
-  const claudeJsonPath = join(homedir(), ".claude.json");
-  let existing: Record<string, unknown> = {};
-
-  if (existsSync(claudeJsonPath)) {
-    existing = readJsonFile(claudeJsonPath) as Record<string, unknown>;
+  mergeMcpsIntoFile(mcps, join(home, ".claude.json"), "~/.claude.json");
+  for (const dir of claudeProfileDirs(home, true)) {
+    mergeMcpsIntoFile(mcps, join(dir, ".claude.json"), `${tildePath(dir, home)}/.claude.json`);
   }
-
-  if (!existing.mcpServers) {
-    existing.mcpServers = {};
-  }
-  const servers = existing.mcpServers as Record<string, unknown>;
-
-  for (const mcp of mcps) {
-    const type = "url" in mcp.config ? "http" : "stdio";
-    servers[mcp.name] = mergeTargetConfig(servers[mcp.name], { ...mcp.config, type }, [
-      "type",
-      "command",
-      "args",
-      "env",
-      "url",
-      "headers",
-    ]);
-    log.success(`Installed MCP ${mcp.name} → ~/.claude.json`);
-  }
-
-  writeFileSync(claudeJsonPath, JSON.stringify(existing, null, 2) + "\n");
 }

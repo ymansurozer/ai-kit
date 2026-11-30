@@ -5,7 +5,12 @@ import { join, dirname } from "path";
 import { readJsonFile } from "./json";
 
 export const STATE_DIR = join(homedir(), ".ai-kit");
-export const STATE_PATH = join(STATE_DIR, "state.json");
+export const STATE_PATH = statePathFor(homedir());
+
+/** The state file for a given home dir — `STATE_PATH` when `home` is the real one. */
+export function statePathFor(home: string): string {
+  return join(home, ".ai-kit", "state.json");
+}
 
 export interface Installation {
   target: string;
@@ -43,6 +48,10 @@ export interface State {
   // Optional override for this machine's overlay-resolution name. Absent means
   // "use the normalized hostname" (see machine.ts). Older state files lack it.
   machine?: string;
+  // Absolute paths of extra Claude Code config dirs (`CLAUDE_CONFIG_DIR` profiles)
+  // whose `.claude.json` a global Claude install also merges MCP servers into.
+  // Absent means none. Set by `ai-kit config profiles` (see claude-profiles.ts).
+  claudeProfiles?: string[];
   // MCP name → hash of the setup command ai-kit last ran successfully for it (see
   // mcp-setup.ts). Machine-wide, not per installation: a setup installs into
   // ~/.ai-kit, which every installation's launch command shares.
@@ -139,6 +148,22 @@ export function readMachineOverrideFrom(path: string): string | undefined {
 export function saveMachineOverrideTo(path: string, name: string): void {
   const state = readStateFrom(path);
   state.machine = name;
+  writeStateTo(path, state);
+}
+
+/** Read the stored extra Claude profile dirs (top-level `claudeProfiles`); `[]` when none. */
+export function readClaudeProfilesFrom(path: string): string[] {
+  return readStateFrom(path).claudeProfiles ?? [];
+}
+
+/** Store the extra Claude profile dirs, preserving the rest of state. `[]` removes the key. */
+export function saveClaudeProfilesTo(path: string, dirs: string[]): void {
+  const state = readStateFrom(path);
+  if (dirs.length > 0) {
+    state.claudeProfiles = dirs;
+  } else {
+    delete state.claudeProfiles;
+  }
   writeStateTo(path, state);
 }
 

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 
+import { claudeProfileDirs } from "./claude-profiles";
 import { log } from "./log";
 import { stripClaudeMcpEntries } from "./targets/claude";
 import { stripCodexMcpSections } from "./targets/codex";
@@ -41,25 +42,31 @@ export function pruneSkills(target: TargetName, global: boolean, cwd: string, ho
   }
 }
 
-/** The MCP destination file and matching section-stripper for a target that
- * supports MCP config; `undefined` for Pi, which installs no MCPs. */
+/** The MCP destination files and matching section-stripper for a target that
+ * supports MCP config; `undefined` for Pi, which installs no MCPs. Claude's global
+ * destinations include each extra profile's `.claude.json` (see `claudeProfileDirs`). */
 function mcpDestFor(
   target: TargetName,
   global: boolean,
   cwd: string,
   home: string,
-): { path: string; strip: (content: string, names: string[], sourcePath?: string) => string } | undefined {
+): { paths: string[]; strip: (content: string, names: string[], sourcePath?: string) => string } | undefined {
   switch (target) {
     case "claude":
-      return { path: global ? join(home, ".claude.json") : join(cwd, ".mcp.json"), strip: stripClaudeMcpEntries };
+      return {
+        paths: global
+          ? [join(home, ".claude.json"), ...claudeProfileDirs(home, false).map((dir) => join(dir, ".claude.json"))]
+          : [join(cwd, ".mcp.json")],
+        strip: stripClaudeMcpEntries,
+      };
     case "codex":
       return {
-        path: global ? join(configRootFor("codex", home), "config.toml") : join(cwd, ".codex", "config.toml"),
+        paths: [global ? join(configRootFor("codex", home), "config.toml") : join(cwd, ".codex", "config.toml")],
         strip: stripCodexMcpSections,
       };
     case "opencode":
       return {
-        path: global ? join(configRootFor("opencode", home), "opencode.json") : join(cwd, "opencode.json"),
+        paths: [global ? join(configRootFor("opencode", home), "opencode.json") : join(cwd, "opencode.json")],
         strip: stripOpencodeMcpEntries,
       };
     case "pi":
@@ -68,23 +75,28 @@ function mcpDestFor(
 }
 
 /**
- * Remove the named MCP entries from the target's MCP destination file, leaving
+ * Remove the named MCP entries from the target's MCP destination files, leaving
  * every other entry and all non-MCP content intact (the strippers only touch the
- * ai-kit-rendered sections). Missing destination file → nothing to do. Pi has no
- * MCP support, so its prune list is always empty.
+ * ai-kit-rendered sections). A missing destination file has nothing to strip. Pi
+ * has no MCP support, so its prune list is always empty.
  */
 export function pruneMcps(target: TargetName, global: boolean, cwd: string, home: string, names: string[]): void {
   if (names.length === 0) {
     return;
   }
   const dest = mcpDestFor(target, global, cwd, home);
-  if (!dest || !existsSync(dest.path)) {
+  if (!dest) {
     return;
   }
-  const content = readFileSync(dest.path, "utf-8");
-  const stripped = dest.strip(content, names, dest.path);
-  if (stripped !== content) {
-    writeFileSync(dest.path, stripped);
-    log.info(`Removed MCP(s) ${names.join(", ")} from ${dest.path}`);
+  for (const path of dest.paths) {
+    if (!existsSync(path)) {
+      continue;
+    }
+    const content = readFileSync(path, "utf-8");
+    const stripped = dest.strip(content, names, path);
+    if (stripped !== content) {
+      writeFileSync(path, stripped);
+      log.info(`Removed MCP(s) ${names.join(", ")} from ${path}`);
+    }
   }
 }
