@@ -126,11 +126,14 @@ export function stripClaudeMcpEntries(content: string, names: string[], sourcePa
  * extra Claude profile dir listed in `home`'s state (see `claudeProfileDirs`).
  */
 export function installMcpsGlobal(mcps: McpConfig[], home: string): void {
+  // Resolved before the empty-run return, so a missing listed dir is reported on
+  // every global install, including one that only prunes.
+  const profileDirs = claudeProfileDirs(home, true);
   if (mcps.length === 0) {
     return;
   }
   mergeMcpsIntoFile(mcps, join(home, ".claude.json"), "~/.claude.json");
-  for (const dir of claudeProfileDirs(home, true)) {
+  for (const dir of profileDirs) {
     mergeMcpsIntoFile(mcps, join(dir, ".claude.json"), `${tildePath(dir, home)}/.claude.json`);
   }
 }

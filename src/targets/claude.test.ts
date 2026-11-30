@@ -420,10 +420,10 @@ describe("installClaude global MCPs with Claude profiles", () => {
 
   // Runs the public installer in a subprocess whose HOME is the temp dir, and
   // returns its stdout with ANSI colour codes stripped, one entry per line.
-  function runInstall(): string[] {
+  function runInstall(installed: McpConfig[] = mcps): string[] {
     const script = `
       import { installClaude } from ${JSON.stringify(claudeUrl)};
-      installClaude([], ${JSON.stringify(mcps)}, true, ${JSON.stringify(homeDir)});
+      installClaude([], ${JSON.stringify(installed)}, true, ${JSON.stringify(homeDir)});
     `;
     const result = spawnSync(process.execPath, ["-e", script], {
       env: { ...process.env, HOME: homeDir },
@@ -510,6 +510,19 @@ describe("installClaude global MCPs with Claude profiles", () => {
     expect(lines).toContain("⚠ Claude profile ~/.claude-gone does not exist — skipped");
     expect(readJson(join(outsideDir, ".claude.json")).mcpServers.alpha).toBeDefined();
     expect(readJson(join(homeDir, ".claude.json")).mcpServers.alpha).toBeDefined();
+  });
+
+  test("a missing listed dir is reported even when the install publishes no MCPs", () => {
+    setProfiles([join(homeDir, ".claude-gone")]);
+
+    expect(runInstall([])).toEqual(["⚠ Claude profile ~/.claude-gone does not exist — skipped"]);
+  });
+
+  test("with no MCPs and no profiles set, an install prints and writes nothing", () => {
+    setProfiles(undefined);
+
+    expect(runInstall([])).toEqual([""]);
+    expect(listFiles(homeDir)).toEqual([".ai-kit/state.json"]);
   });
 
   test("a listed path equal to the home dir is skipped silently", () => {

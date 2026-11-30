@@ -16,6 +16,11 @@ describe("resolveProfileDir", () => {
     expect(resolveProfileDir("../p", "/home/u", "/work/repo")).toBe("/work/p");
     expect(resolveProfileDir("/abs/p", "/home/u", "/work")).toBe("/abs/p");
   });
+
+  test("keeps ~ with extra slashes inside home", () => {
+    expect(resolveProfileDir("~//tmp", "/home/u", "/work")).toBe("/home/u/tmp");
+    expect(resolveProfileDir("~///", "/home/u", "/work")).toBe("/home/u");
+  });
 });
 
 describe("configProfiles", () => {

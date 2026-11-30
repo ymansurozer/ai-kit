@@ -11,7 +11,8 @@ export function resolveProfileDir(raw: string, home: string, cwd: string): strin
     return resolve(home);
   }
   if (raw.startsWith("~/")) {
-    return resolve(home, raw.slice(2));
+    // Every leading slash goes, or `~//tmp` would resolve to `/tmp`.
+    return resolve(home, raw.slice(1).replace(/^\/+/, ""));
   }
   return resolve(cwd, raw);
 }
