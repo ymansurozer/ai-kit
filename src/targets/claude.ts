@@ -126,8 +126,8 @@ export function stripClaudeMcpEntries(content: string, names: string[], sourcePa
  * extra Claude profile dir listed in `home`'s state (see `claudeProfileDirs`).
  */
 export function installMcpsGlobal(mcps: McpConfig[], home: string): void {
-  // Resolved before the empty-run return, so a missing listed dir is reported on
-  // every global install, including one that only prunes.
+  // Resolved before the empty-run return, so a missing listed dir is reported
+  // whenever a global install reaches this installer, even one that publishes no MCPs.
   const profileDirs = claudeProfileDirs(home, true);
   if (mcps.length === 0) {
     return;
