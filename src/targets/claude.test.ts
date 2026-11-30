@@ -388,6 +388,12 @@ function listFiles(dir: string, prefix = ""): string[] {
   );
 }
 
+// Every file under a temp HOME except Bun's own `.bun/`, where the subprocess's Bun
+// may write its transpiler cache (it does on CI) — never a file AI Kit writes.
+function filesWrittenUnder(home: string): string[] {
+  return listFiles(home).filter((path) => !path.startsWith(".bun/"));
+}
+
 describe("installClaude global MCPs with Claude profiles", () => {
   const claudeUrl = pathToFileURL(join(import.meta.dir, "claude.ts")).href;
 
@@ -453,7 +459,7 @@ describe("installClaude global MCPs with Claude profiles", () => {
 
       expect(readFileSync(join(homeDir, ".claude.json"), "utf-8")).toBe(expectedHomeJson);
       expect(lines).toEqual(["✓ Installed MCP alpha → ~/.claude.json", "✓ Installed MCP beta → ~/.claude.json"]);
-      expect(listFiles(homeDir).toSorted()).toEqual([".ai-kit/state.json", ".claude.json"]);
+      expect(filesWrittenUnder(homeDir).toSorted()).toEqual([".ai-kit/state.json", ".claude.json"]);
     });
   }
 
@@ -522,7 +528,7 @@ describe("installClaude global MCPs with Claude profiles", () => {
     setProfiles(undefined);
 
     expect(runInstall([])).toEqual([""]);
-    expect(listFiles(homeDir)).toEqual([".ai-kit/state.json"]);
+    expect(filesWrittenUnder(homeDir)).toEqual([".ai-kit/state.json"]);
   });
 
   test("a listed path equal to the home dir is skipped silently", () => {
