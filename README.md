@@ -282,6 +282,18 @@ ai-kit config machine            # print the effective name and where it came fr
 ai-kit config machine devbox     # pin an overlay name for this machine
 ```
 
+### Extra Claude profiles
+
+A machine running several Claude Code profiles (each a `CLAUDE_CONFIG_DIR`) keeps MCP servers per profile, in `<dir>/.claude.json`. List the extra dirs and a global Claude install merges AI Kit's MCPs into each one as well as `~/.claude.json`:
+
+```bash
+ai-kit config profiles ~/.claude-work ~/.claude-personal   # replace the list
+ai-kit config profiles                                     # print it
+ai-kit config profiles --clear                             # empty it
+```
+
+A listed dir that doesn't exist is skipped with a warning. Dropping a dir from the list leaves its `.claude.json` with whatever AI Kit last wrote there.
+
 ### `${VAR}` expansion — resolved at install, not launch
 
 Config files support `${VAR}` placeholders too, but they behave **differently** from [MCP placeholders](#where-to-set-the-values): a config `${VAR}` is expanded from your environment **at install time**, then written concretely into the harness's config file — harnesses don't resolve `${VAR}` in their own settings. MCP placeholders, by contrast, pass through untouched and resolve at MCP launch time.
@@ -391,6 +403,7 @@ Harness config is global-only and mirrors `config/<target>/` into each tool's co
 | `ai-kit config install [target]`          | Install centralized harness config (global)  |
 | `ai-kit config capture [target]`          | Copy live machine config into the repo tree  |
 | `ai-kit config machine [name]`            | Show or set this machine's overlay name      |
+| `ai-kit config profiles [dir…] [--clear]` | Show, set, or clear extra Claude profiles    |
 | `ai-kit skill add <name>`                 | Scaffold a new skill                         |
 | `ai-kit skill add <name> --from <source>` | Fetch a skill from the ecosystem             |
 | `ai-kit skill update`                     | Re-fetch all third-party skills              |
