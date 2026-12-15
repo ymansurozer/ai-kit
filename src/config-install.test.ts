@@ -979,6 +979,29 @@ describe("config install across extra Claude profile dirs", () => {
     expect(existsSync(join(profile, "CLAUDE.md"))).toBe(false);
   });
 
+  test.each(["existing", "missing"])("leaves %s live Claude state behind a profile config symlink alone", (state) => {
+    const livePath = join(profile, ".claude.json");
+    const dest = join(profile, "settings.json");
+    const liveContent = '{"mcpServers":{"mine":{}}}';
+    if (state === "existing") {
+      writeFileSync(livePath, liveContent);
+    }
+    symlinkSync(".claude.json", dest);
+    writeConfig("claude/settings.json", '{"theme":"dark"}');
+
+    const output = install({ force: true });
+
+    expect(output).toContain(`Skipped config settings.json → ${dest}: destination resolves to live Claude state`);
+    expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+    if (state === "existing") {
+      expect(readFileSync(livePath, "utf-8")).toBe(liveContent);
+    } else {
+      expect(existsSync(livePath)).toBe(false);
+    }
+    expect(readStateFrom(statePath).installations[0]?.configFiles?.[dest]).toBeUndefined();
+    expect(readFileSync(join(claudeRoot, "settings.json"), "utf-8")).toBe('{"theme":"dark"}');
+  });
+
   test("a profile destination that cannot be written is reported, and the other writes' hashes still persist", () => {
     writeConfig("claude/CLAUDE.md", "v1");
     writeConfig("claude/agents/reviewer.md", "r1");

@@ -1,7 +1,7 @@
 import { createHash } from "crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "fs";
 import { homedir } from "os";
-import { basename, dirname, join } from "path";
+import { basename, dirname, join, resolve } from "path";
 
 import { claudeProfileDirs } from "./claude-profiles";
 import { loadMcps, type McpConfig } from "./config";
@@ -60,6 +60,8 @@ export interface InstallConfigFilesOptions {
   /** Real paths (symlinks resolved) of destinations handled so far this run. Each
    * destination's real path is added; see `profileCopy` for who skips on them. */
   handledRealPaths?: Set<string>;
+  /** Resolved paths of live Claude state files, which config writes must skip. */
+  protectedRealPaths?: ReadonlySet<string>;
   /** The files are an extra Claude profile's copies: a destination resolving to a
    * path in `handledRealPaths` is left alone and reported nowhere, and one that
    * fails to read or write is reported as an `inaccessible` skip instead of
@@ -75,12 +77,24 @@ function sha256(content: string | Buffer): string {
 
 /** `path` with every symlink resolved, including those of a not-yet-existing
  * destination's existing ancestors. */
-function realDestPath(path: string): string {
+function realDestPath(path: string, seen = new Set<string>()): string {
   try {
     return realpathSync(path);
   } catch {
     const parent = dirname(path);
-    return parent === path ? path : join(realDestPath(parent), basename(path));
+    if (parent === path || seen.has(path)) {
+      return path;
+    }
+    seen.add(path);
+    const realParent = realDestPath(parent, seen);
+    let link: string;
+    try {
+      // realpath can't follow a link when its target doesn't exist yet.
+      link = readlinkSync(path);
+    } catch {
+      return join(realParent, basename(path));
+    }
+    return realDestPath(resolve(realParent, link), seen);
   }
 }
 
@@ -207,12 +221,16 @@ export function installConfigFiles(
 
   for (const file of files) {
     const dest = join(rootDir, file.relPath);
-    if (options.handledRealPaths) {
+    if (options.handledRealPaths || options.protectedRealPaths) {
       const real = realDestPath(dest);
-      if (options.profileCopy && options.handledRealPaths.has(real)) {
+      if (options.protectedRealPaths?.has(real)) {
+        log.warn(`Skipped config ${file.relPath} → ${dest}: destination resolves to live Claude state at ${real}`);
         continue;
       }
-      options.handledRealPaths.add(real);
+      if (options.profileCopy && options.handledRealPaths?.has(real)) {
+        continue;
+      }
+      options.handledRealPaths?.add(real);
     }
     const keys = typeof file.content === "string" ? ownedKeysFor(file.relPath) : [];
     // Per-key ownership needs parseable text: the manifest loader already rejects
@@ -423,6 +441,11 @@ function writeConfigForTarget(
   const ownedKeysFor = (relPath: string) => opts.machineOwned.ownedKeysFor(target, relPath);
   // Only the claude target fans out to profile dirs, so only it dedupes by real path.
   const handledRealPaths = target === "claude" ? new Set<string>() : undefined;
+  const profileDirs = target === "claude" ? claudeProfileDirs(opts.home, true) : [];
+  const protectedRealPaths =
+    target === "claude"
+      ? new Set([opts.home, ...profileDirs].map((dir) => realDestPath(join(dir, ".claude.json"))))
+      : undefined;
   const writeUnder = (
     dir: string,
     recordedHashes: Record<string, string>,
@@ -433,6 +456,7 @@ function writeConfigForTarget(
       force: opts.force,
       ownedKeysFor,
       handledRealPaths,
+      protectedRealPaths,
       profileCopy: inProfile,
     });
     for (const relPath of outcome.installed) {
@@ -459,18 +483,16 @@ function writeConfigForTarget(
   // symlinked to `~/.claude`'s) is that same file, so it is neither written again
   // nor reported, and records no hash of its own.
   const hashes = { ...outcome.hashes };
-  if (target === "claude") {
-    for (const dir of claudeProfileDirs(opts.home, true)) {
-      const recorded: Record<string, string> = {};
-      for (const file of expandedFiles) {
-        const hash = opts.recordedHashes[join(dir, file.relPath)];
-        if (hash !== undefined) {
-          recorded[file.relPath] = hash;
-        }
+  for (const dir of profileDirs) {
+    const recorded: Record<string, string> = {};
+    for (const file of expandedFiles) {
+      const hash = opts.recordedHashes[join(dir, file.relPath)];
+      if (hash !== undefined) {
+        recorded[file.relPath] = hash;
       }
-      for (const [relPath, hash] of Object.entries(writeUnder(dir, recorded, true).hashes)) {
-        hashes[join(dir, relPath)] = hash;
-      }
+    }
+    for (const [relPath, hash] of Object.entries(writeUnder(dir, recorded, true).hashes)) {
+      hashes[join(dir, relPath)] = hash;
     }
   }
 
