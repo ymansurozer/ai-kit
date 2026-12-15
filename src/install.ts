@@ -100,30 +100,6 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
   const home = homedir();
   const claudeProfiles = options.global && target === "claude" ? claudeProfileDirs(home, true) : undefined;
 
-  // Config phase (global only, PRD behaviors 1, 2, 3, 11): write this target's
-  // config files BEFORE the target installer's MCP merge so MCP sections land on
-  // top of the config file and the recorded hash covers the final content
-  // (behavior 10). Falls out of the descriptor tree — Pi installs config even
-  // though it gets no MCPs. Runs before the skills/MCPs early-return so a
-  // config-only tree still installs.
-  let configResult: ConfigTargetOutcome | undefined;
-  if (options.global) {
-    configResult = configPhase(target, { home, force: options.force, tree, claudeProfiles });
-    if (target === "claude" && Object.keys(configResult.hashes).length > 0) {
-      // Claude config files and MCP state use separate paths. Record the written
-      // config even if the later MCP merge fails on a profile's live state.
-      saveInstallation({
-        target,
-        global: true,
-        config: true,
-        skills: [],
-        mcps: [],
-        configFiles: configResult.hashes,
-        installedAt: new Date().toISOString(),
-      });
-    }
-  }
-
   let skills = loadSkills();
   let mcps = loadMcps();
 
@@ -157,6 +133,31 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
 
   const supportsMcps = DESCRIPTORS[target].supportsMcps;
   const installedMcps = supportsMcps ? mcps : [];
+
+  // An omitted selection follows additions to the repo on sync. An explicit
+  // selection keeps the requested names that resolved. Pi only installs skills.
+  const recordedSkills = options.skills ? skills.map((s) => s.name) : undefined;
+  const recordedMcps = options.mcps ? installedMcps.map((m) => m.name) : supportsMcps ? undefined : [];
+
+  // Write global config before the MCP merge and before a config-only install
+  // can return early.
+  let configResult: ConfigTargetOutcome | undefined;
+  if (options.global) {
+    configResult = configPhase(target, { home, force: options.force, tree, claudeProfiles });
+    if (target === "claude" && Object.keys(configResult.hashes).length > 0) {
+      // Checkpoint the written config and the selection so sync can finish
+      // after a failed MCP merge. Record the pruning snapshot after installation.
+      saveInstallation({
+        target,
+        global: true,
+        config: true,
+        skills: recordedSkills,
+        mcps: recordedMcps,
+        configFiles: configResult.hashes,
+        installedAt: new Date().toISOString(),
+      });
+    }
+  }
 
   log.heading(`Installing to ${target}${options.global ? " (global)" : ""}`);
 
@@ -230,13 +231,6 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
   // merge AND the prune above have run, so the recorded hash covers the final
   // content (behavior 10) and a pruned MCP entry does not read back as self-drift.
   const configFiles = configResult ? finalizeMcpManagedHashes(target, configResult) : undefined;
-
-  // Record the SELECTION, not the resolved snapshot: a full install (no --skills/
-  // --mcps) records `undefined` so sync re-scans the repo each cycle and picks up
-  // additions/removals; a cherry-picked install records its explicit list. Pi has
-  // no MCP support, so its mcps selection is permanently empty, not "all".
-  const recordedSkills = options.skills ? skills.map((s) => s.name) : undefined;
-  const recordedMcps = options.mcps ? installedMcps.map((m) => m.name) : supportsMcps ? undefined : [];
 
   saveInstallation({
     target,

@@ -178,7 +178,7 @@ describe("global install config phase", () => {
     }
   });
 
-  test("Claude config hashes survive a profile MCP merge failure and allow the retry to update both copies", () => {
+  test("Claude config hashes and requested MCPs survive a profile merge failure so sync can finish", () => {
     const profile = join(homeDir, ".claude-work");
     const statePath = statePathFor(homeDir);
     const profileSettings = join(profile, "settings.json");
@@ -194,17 +194,20 @@ describe("global install config phase", () => {
     const recorded = findInstallationFrom(statePath, "claude", true, undefined);
     const hash = createHash("sha256").update('{"model":"opus"}').digest("hex");
     expect(recorded?.configFiles).toEqual({ "settings.json": hash, [profileSettings]: hash });
-    expect(recorded?.mcps).toEqual([]);
+    expect(recorded?.skills).toEqual([]);
+    expect(recorded?.mcps).toEqual([mcpName]);
+    expect(recorded?.installedSkills).toBeUndefined();
     expect(recorded?.installedMcps).toBeUndefined();
 
     writeConfig("claude/settings.json", '{"model":"sonnet"}');
     writeFileSync(profileMcps, "{}");
-    const retry = runInstallFrom("claude", options, homeDir, configDir);
+    const retry = runSyncFrom(homeDir, configDir);
     expect(retry.status).toBe(0);
     expect(retry.stdout).not.toContain("Skipped config");
     expect(readFileSync(profileSettings, "utf-8")).toBe('{"model":"sonnet"}');
     expect(readFileSync(join(homeDir, ".claude/settings.json"), "utf-8")).toBe('{"model":"sonnet"}');
     expect(JSON.parse(readFileSync(profileMcps, "utf-8")).mcpServers[mcpName]).toBeDefined();
+    expect(findInstallationFrom(statePath, "claude", true, undefined)?.installedMcps).toEqual([mcpName]);
   });
 
   test("a global Claude install with config files and MCPs warns about a missing profile once", () => {
