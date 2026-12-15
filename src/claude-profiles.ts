@@ -42,15 +42,12 @@ export function checkClaudeProfileDir(dir: string, home: string, warnMissing: bo
 /**
  * The extra Claude profile dirs a global install manages beside the defaults —
  * MCPs in `<dir>/.claude.json`, config files under `<dir>/`: the listed dirs from `home`'s state, minus `home`
- * itself (already the default destination). Skip missing dirs and collapse aliases,
- * preferring a listed path with hashes for its config files, then the first listed path.
+ * itself (already the default destination). Skip missing dirs and keep the first
+ * occurrence of each real directory.
  */
-export function claudeProfileDirs(
-  home: string,
-  warnSkipped: boolean,
-  config?: { relPaths: string[]; hashes: Record<string, string> },
-): string[] {
-  const byRealPath = new Map<string, string[]>();
+export function claudeProfileDirs(home: string, warnSkipped: boolean): string[] {
+  const byRealPath = new Map<string, string>();
+  const realHome = existsSync(home) ? realpathSync(home) : resolve(home);
   for (const dir of new Set(readClaudeProfilesFrom(statePathFor(home)))) {
     if (resolve(dir) === resolve(home)) {
       continue;
@@ -59,32 +56,19 @@ export function claudeProfileDirs(
       continue;
     }
     const realPath = realpathSync(dir);
-    const paths = byRealPath.get(realPath);
-    if (paths) {
-      paths.push(dir);
-    } else {
-      byRealPath.set(realPath, [dir]);
+    if (realPath === realHome) {
+      continue;
+    }
+    const first = byRealPath.get(realPath);
+    if (first === undefined) {
+      byRealPath.set(realPath, dir);
+    } else if (warnSkipped) {
+      log.warn(
+        `Claude profile ${tildePath(dir, home)} resolves to the same directory as ${tildePath(first, home)} — skipped`,
+      );
     }
   }
-
-  return [...byRealPath.values()].map((paths) => {
-    const [first] = paths;
-    if (paths.length === 1) {
-      return first;
-    }
-    const keep =
-      paths.find((dir) => config?.relPaths.some((path) => config.hashes[join(dir, path)] !== undefined)) ?? first;
-    if (warnSkipped) {
-      for (const dir of paths) {
-        if (dir !== keep) {
-          log.warn(
-            `Claude profile ${tildePath(dir, home)} resolves to the same directory as ${tildePath(keep, home)} — skipped`,
-          );
-        }
-      }
-    }
-    return keep;
-  });
+  return [...byRealPath.keys()];
 }
 
 export interface ConfigProfilesOptions {
