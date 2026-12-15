@@ -16,15 +16,15 @@ export function installClaude(
   global: boolean,
   cwd: string,
   profileDirs?: readonly string[],
-): void {
+): boolean {
   if (global) {
     installSkillsToDir(skills, join(configRootFor("claude", homedir()), "skills"), "~/.claude/skills");
     cleanupOldCommandLayout(skills);
-    installMcpsGlobal(mcps, homedir(), profileDirs);
-  } else {
-    installSkillsToDir(skills, join(cwd, ".agents", "skills"), ".agents/skills");
-    installMcpsLocal(mcps, cwd);
+    return installMcpsGlobal(mcps, homedir(), profileDirs);
   }
+  installSkillsToDir(skills, join(cwd, ".agents", "skills"), ".agents/skills");
+  installMcpsLocal(mcps, cwd);
+  return false;
 }
 
 /**
@@ -132,18 +132,21 @@ export function stripClaudeMcpEntries(content: string, names: string[], sourcePa
 /**
  * Merge `mcps` into `<home>/.claude.json` and into the `.claude.json` of each
  * extra Claude profile dir listed in `home`'s state (see `claudeProfileDirs`).
+ * Returns whether a selected profile disappeared before its merge.
  */
 export function installMcpsGlobal(
   mcps: McpConfig[],
   home: string,
-  profileDirs: readonly string[] = claudeProfileDirs(home, true),
-): void {
+  profileDirs: readonly string[] = claudeProfileDirs(home, true).dirs,
+): boolean {
   if (mcps.length === 0) {
-    return;
+    return false;
   }
   mergeMcpsIntoFile(mcps, join(home, ".claude.json"), "~/.claude.json");
+  let skippedMissing = false;
   for (const dir of profileDirs) {
     if (!checkClaudeProfileDir(dir, home, true)) {
+      skippedMissing = true;
       continue;
     }
     try {
@@ -153,6 +156,8 @@ export function installMcpsGlobal(
       if ((code !== "ENOENT" && code !== "ENOTDIR") || checkClaudeProfileDir(dir, home, true)) {
         throw err;
       }
+      skippedMissing = true;
     }
   }
+  return skippedMissing;
 }

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathS
 import { homedir } from "os";
 import { basename, dirname, isAbsolute, join, sep } from "path";
 
-import { claudeProfileDirs } from "./claude-profiles";
+import { claudeProfileDirs, type ResolvedClaudeProfiles } from "./claude-profiles";
 import { loadMcps, type McpConfig } from "./config";
 import {
   defaultConfigDir,
@@ -342,7 +342,7 @@ export interface ConfigInstallOptions {
  * Carries enough for the caller to re-hash mcp-managed files after an MCP merge. */
 export interface ConfigTargetOutcome {
   /** Resolved Claude profiles for the config writes and subsequent MCP merge. */
-  claudeProfiles?: readonly string[];
+  claudeProfiles?: ResolvedClaudeProfiles;
   installed: string[];
   skippedDrift: SkippedDrift[];
   skippedMissingVar: { relPath: string; missing: string[] }[];
@@ -457,7 +457,8 @@ function writeConfigForTarget(
   const defaultRealPaths = target === "claude" ? new Set<string>() : undefined;
   const claudeProfiles = target === "claude" ? claudeProfileDirs(opts.home, true) : undefined;
   const protectedRealPaths =
-    claudeProfiles && new Set([opts.home, ...claudeProfiles].map((dir) => realDestPath(join(dir, ".claude.json"))));
+    claudeProfiles &&
+    new Set([opts.home, ...claudeProfiles.dirs].map((dir) => realDestPath(join(dir, ".claude.json"))));
   const writeUnder = (
     dir: string,
     filesToWrite: ConfigFile[],
@@ -494,7 +495,7 @@ function writeConfigForTarget(
   // nearer root so adding a repo file like nested/settings.json cannot replace
   // the nested profile's settings.json.
   const profileOwners = new Map<string, string>();
-  for (const dir of claudeProfiles ?? []) {
+  for (const dir of claudeProfiles?.dirs ?? []) {
     for (const file of expandedFiles) {
       const dest = join(dir, file.relPath);
       const owner = profileOwners.get(dest);
@@ -504,7 +505,7 @@ function writeConfigForTarget(
     }
   }
   const profileHashes: Record<string, string> = {};
-  for (const dir of claudeProfiles ?? []) {
+  for (const dir of claudeProfiles?.dirs ?? []) {
     const ownedFiles = expandedFiles.filter((file) => profileOwners.get(join(dir, file.relPath)) === dir);
     writeUnder(dir, ownedFiles, profileHashes);
   }

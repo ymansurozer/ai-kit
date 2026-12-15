@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdtempSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync, mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pathToFileURL } from "url";
@@ -39,6 +39,10 @@ function runInstallFrom(target: string, options: Record<string, unknown>, homeDi
 
 function runSyncFrom(homeDir: string, configDir: string) {
   return run(`import { sync } from ${JSON.stringify(syncUrl)};\nsync();`, homeDir, configDir);
+}
+
+function readClaudeMcpServers(dir: string) {
+  return JSON.parse(readFileSync(join(dir, ".claude.json"), "utf-8")).mcpServers;
 }
 
 describe("global install config phase", () => {
@@ -225,25 +229,37 @@ describe("global install config phase", () => {
     expect(existsSync(join(profile, ".claude.json"))).toBe(true);
   });
 
-  test("a Claude profile that disappears during MCP setup is skipped with one warning", () => {
+  test("a Claude profile skipped during MCP setup gets pending removals on the next sync", () => {
     const gone = join(homeDir, ".claude-gone");
     const moved = join(homeDir, "moved");
     const kept = join(homeDir, ".claude-kept");
     mkdirSync(gone);
     mkdirSync(kept);
-    saveClaudeProfilesTo(statePathFor(homeDir), [gone, kept]);
+    const statePath = statePathFor(homeDir);
+    saveClaudeProfilesTo(statePath, [gone, kept]);
+    saveInstallationTo(statePath, {
+      target: "claude",
+      global: true,
+      skills: [],
+      mcps: [mcpName],
+      installedMcps: ["retired"],
+      installedAt: new Date().toISOString(),
+    });
+    for (const dir of [homeDir, gone, kept]) {
+      writeFileSync(join(dir, ".claude.json"), '{"mcpServers":{"retired":{"command":"old"}}}');
+    }
     writeFileSync(
       mcpPath,
       JSON.stringify({
         config: { command: "true" },
-        setup: { command: "mv", args: [gone, moved], creates: moved },
+        setup: { command: "mv", args: [gone, moved] },
       }),
     );
 
     const result = run(
-      `import { install } from ${JSON.stringify(installUrl)};
+      `import { sync } from ${JSON.stringify(syncUrl)};
       delete process.env.AI_KIT_SKIP_MCP_SETUP;
-      process.exitCode = install("claude", ${JSON.stringify({ global: true, skills: [], mcps: [mcpName] })}) ? 0 : 1;`,
+      process.exitCode = sync() ? 0 : 1;`,
       homeDir,
       configDir,
     );
@@ -252,10 +268,19 @@ describe("global install config phase", () => {
     expect(result.stdout.match(/Claude profile ~\/\.claude-gone does not exist/g)).toHaveLength(1);
     expect(existsSync(gone)).toBe(false);
     expect(existsSync(join(moved, "settings.json"))).toBe(true);
-    expect(existsSync(join(moved, ".claude.json"))).toBe(false);
+    expect(readClaudeMcpServers(moved).retired).toBeDefined();
+    expect(readClaudeMcpServers(moved)[mcpName]).toBeUndefined();
     for (const dir of [homeDir, kept]) {
-      expect(JSON.parse(readFileSync(join(dir, ".claude.json"), "utf-8")).mcpServers[mcpName]).toBeDefined();
+      expect(readClaudeMcpServers(dir)[mcpName]).toBeDefined();
+      expect(readClaudeMcpServers(dir).retired).toBeUndefined();
     }
+    expect(findInstallationFrom(statePath, "claude", true, undefined)?.installedMcps).toEqual([mcpName, "retired"]);
+
+    renameSync(moved, gone);
+    expect(runSyncFrom(homeDir, configDir).status).toBe(0);
+    expect(readClaudeMcpServers(gone)[mcpName]).toBeDefined();
+    expect(readClaudeMcpServers(gone).retired).toBeUndefined();
+    expect(findInstallationFrom(statePath, "claude", true, undefined)?.installedMcps).toEqual([mcpName]);
   });
 
   test("a global Claude install collapses aliases and writes config and MCPs through the real path", () => {
@@ -339,7 +364,7 @@ describe("global install config phase", () => {
 
     expect(result.status).toBe(0);
     expect(existsSync(alias)).toBe(false);
-    const servers = JSON.parse(readFileSync(join(profile, ".claude.json"), "utf-8")).mcpServers;
+    const servers = readClaudeMcpServers(profile);
     expect(servers[mcpName]).toBeDefined();
     expect(servers.retired).toBeUndefined();
   });

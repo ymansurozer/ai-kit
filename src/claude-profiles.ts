@@ -1,6 +1,6 @@
 import { existsSync, realpathSync, statSync } from "fs";
 import { homedir } from "os";
-import { join, resolve } from "path";
+import { resolve } from "path";
 
 import { log } from "./log";
 import { readClaudeProfilesFrom, saveClaudeProfilesTo, STATE_PATH, statePathFor } from "./state";
@@ -39,20 +39,27 @@ export function checkClaudeProfileDir(dir: string, home: string, warnMissing: bo
   return false;
 }
 
+export interface ResolvedClaudeProfiles {
+  dirs: string[];
+  skippedMissing: boolean;
+}
+
 /**
  * The extra Claude profile dirs a global install manages beside the defaults —
  * MCPs in `<dir>/.claude.json`, config files under `<dir>/`: the listed dirs from `home`'s state, minus `home`
  * itself (already the default destination). Skip missing dirs and keep the first
  * occurrence of each real directory.
  */
-export function claudeProfileDirs(home: string, warnSkipped: boolean): string[] {
+export function claudeProfileDirs(home: string, warnSkipped: boolean): ResolvedClaudeProfiles {
   const byRealPath = new Map<string, string>();
+  let skippedMissing = false;
   const realHome = existsSync(home) ? realpathSync(home) : resolve(home);
   for (const dir of new Set(readClaudeProfilesFrom(statePathFor(home)))) {
     if (resolve(dir) === resolve(home)) {
       continue;
     }
     if (!checkClaudeProfileDir(dir, home, warnSkipped)) {
+      skippedMissing = true;
       continue;
     }
     const realPath = realpathSync(dir);
@@ -68,7 +75,7 @@ export function claudeProfileDirs(home: string, warnSkipped: boolean): string[] 
       );
     }
   }
-  return [...byRealPath.keys()];
+  return { dirs: [...byRealPath.keys()], skippedMissing };
 }
 
 export interface ConfigProfilesOptions {

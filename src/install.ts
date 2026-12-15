@@ -20,7 +20,7 @@ type TargetInstaller = (
   global: boolean,
   cwd: string,
   claudeProfiles?: readonly string[],
-) => void;
+) => boolean | void;
 
 const TARGETS: Record<string, TargetInstaller> = {
   claude: installClaude,
@@ -201,14 +201,16 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
   }
   const publishedMcps = installedMcps.filter((m) => !heldMcps.includes(m.name));
 
+  let skippedProfileMerge = false;
   if (!nothingToInstall) {
-    TARGETS[target](
-      skills,
-      mcps.filter((m) => !heldMcps.includes(m.name)),
-      options.global,
-      cwd,
-      configResult?.claudeProfiles,
-    );
+    skippedProfileMerge =
+      TARGETS[target](
+        skills,
+        mcps.filter((m) => !heldMcps.includes(m.name)),
+        options.global,
+        cwd,
+        configResult?.claudeProfiles?.dirs,
+      ) === true;
   }
 
   // Prune orphans: names the snapshot recorded that this run did NOT install. Only
@@ -223,7 +225,7 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
   const pruneSkillNames = (priorSkills ?? []).filter((n) => !thisRunSkillNames.includes(n));
   const pruneMcpNames = (priorMcps ?? []).filter((n) => !thisRunMcpNames.includes(n));
   pruneSkills(target, options.global, cwd, home, pruneSkillNames);
-  pruneMcps(target, options.global, cwd, home, pruneMcpNames);
+  const skippedProfilePrune = pruneMcps(target, options.global, cwd, home, pruneMcpNames, configResult?.claudeProfiles);
 
   // Re-hash mcp-managed destination files the config phase wrote, now that the MCP
   // merge AND the prune above have run, so the recorded hash covers the final
@@ -236,10 +238,10 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
     path: installPath,
     skills: recordedSkills,
     mcps: recordedMcps,
-    // The pruning snapshot: the exact names installed this run, replaced wholesale
-    // so the next run's prune set is `this snapshot − that run's installed names`.
     installedSkills: thisRunSkillNames,
-    installedMcps: thisRunMcpNames,
+    // Keep pending removals in the pruning snapshot until every listed profile is reachable.
+    installedMcps:
+      skippedProfileMerge || skippedProfilePrune ? [...thisRunMcpNames, ...pruneMcpNames] : thisRunMcpNames,
     // Mark every global install as config-bearing so config-only and full
     // installs look alike to sync (config sticks across saves in state).
     config: options.global || undefined,
