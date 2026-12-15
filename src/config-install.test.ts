@@ -1002,6 +1002,34 @@ describe("config install across extra Claude profile dirs", () => {
     expect(readFileSync(join(claudeRoot, "settings.json"), "utf-8")).toBe('{"theme":"dark"}');
   });
 
+  test.each([".claude.json", "state.json"])("resolves a relative symlink chain before checking %s", (name) => {
+    const other = join(home, ".claude-other");
+    const relay = join(profile, "relay");
+    const dest = join(other, name);
+    mkdirSync(join(other, "subdir"), { recursive: true });
+    mkdirSync(relay);
+    saveClaudeProfilesTo(statePath, [profile, other]);
+    symlinkSync("../../.claude-other/subdir", join(relay, "linked-dir"));
+    symlinkSync(`relay/linked-dir/../${name}`, join(profile, "settings.json"));
+    writeConfig("claude/settings.json", '{"theme":"dark"}');
+
+    if (name === ".claude.json") {
+      const output = install({ force: true });
+      expect(output).toContain(`destination resolves to live Claude state at ${join(fs.realpathSync(other), name)}`);
+      expect(existsSync(dest)).toBe(false);
+    } else {
+      // Collapsing ".." too early leads to this distinct live file.
+      const liveContent = '{"mcpServers":{"mine":{}}}';
+      writeFileSync(join(relay, name), liveContent);
+      symlinkSync(`relay/${name}`, join(profile, ".claude.json"));
+
+      const output = install({ force: true });
+      expect(output).not.toContain("Skipped config");
+      expect(readFileSync(dest, "utf-8")).toBe('{"theme":"dark"}');
+      expect(readFileSync(join(profile, ".claude.json"), "utf-8")).toBe(liveContent);
+    }
+  });
+
   test("a profile destination that cannot be written is reported, and the other writes' hashes still persist", () => {
     writeConfig("claude/CLAUDE.md", "v1");
     writeConfig("claude/agents/reviewer.md", "r1");

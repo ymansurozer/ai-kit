@@ -1,7 +1,7 @@
 import { createHash } from "crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "fs";
 import { homedir } from "os";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, isAbsolute, join, sep } from "path";
 
 import { claudeProfileDirs } from "./claude-profiles";
 import { loadMcps, type McpConfig } from "./config";
@@ -78,24 +78,35 @@ function sha256(content: string | Buffer): string {
 /** `path` with every symlink resolved, including those of a not-yet-existing
  * destination's existing ancestors. */
 function realDestPath(path: string, seen = new Set<string>()): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    const parent = dirname(path);
-    if (parent === path || seen.has(path)) {
-      return path;
-    }
-    seen.add(path);
-    const realParent = realDestPath(parent, seen);
-    let link: string;
+  // Bun normalizes literal ".." components before realpath; resolve those
+  // components only after looking up their parents.
+  if (!path.split(/[\\/]/).includes("..")) {
     try {
-      // realpath can't follow a link when its target doesn't exist yet.
-      link = readlinkSync(path);
+      return realpathSync(path);
     } catch {
-      return join(realParent, basename(path));
+      // Resolve the missing portion relative to its deepest existing ancestor.
     }
-    return realDestPath(resolve(realParent, link), seen);
   }
+  const parent = dirname(path);
+  if (parent === path) {
+    return path;
+  }
+  const realParent = realDestPath(parent, seen);
+  const candidate = join(realParent, basename(path));
+  if (seen.has(candidate)) {
+    return candidate;
+  }
+  let link: string;
+  try {
+    link = readlinkSync(candidate);
+  } catch {
+    return candidate;
+  }
+  seen.add(candidate);
+  const target = isAbsolute(link) ? link : `${realParent}${sep}${link}`;
+  const realTarget = realDestPath(target, seen);
+  seen.delete(candidate);
+  return realTarget;
 }
 
 /** What to do with one destination that has machine-owned keys: the exact content
