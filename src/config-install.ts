@@ -1,8 +1,9 @@
 import { createHash } from "crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { homedir } from "os";
-import { dirname, join } from "path";
+import { basename, dirname, join } from "path";
 
+import { claudeProfileDirs } from "./claude-profiles";
 import { loadMcps, type McpConfig } from "./config";
 import {
   defaultConfigDir,
@@ -25,11 +26,13 @@ import { mergeOpencodeMcpsGlobal } from "./targets/opencode";
 /** Reason a config destination was skipped: it drifted from the last ai-kit write,
  * it exists but ai-kit has never managed it (adoption case, PRD behavior 8), or —
  * for a file with machine-owned keys — it cannot be parsed, so neither the drift
- * comparison nor the splice can run (machine-owned PRD behavior 12). */
-export type DriftReason = "drifted" | "unmanaged" | "corrupt";
+ * comparison nor the splice can run (machine-owned PRD behavior 12). `inaccessible`
+ * is a profile copy's destination that failed to read or write (see `profileCopy`). */
+export type DriftReason = "drifted" | "unmanaged" | "corrupt" | "inaccessible";
 
 /** One destination left alone this run, with the reason it was skipped. `detail`
- * carries the parse problem for `corrupt`, so the report can name it. */
+ * carries the parse problem for `corrupt` and the I/O error for `inaccessible`,
+ * so the report can name it. */
 export interface SkippedDrift {
   relPath: string;
   reason: DriftReason;
@@ -53,12 +56,31 @@ export interface InstallConfigFilesOptions {
    * tree's manifest. Defaults to none, which keeps every flow byte-for-byte as it
    * was before machine-owned keys existed. */
   ownedKeysFor?: (relPath: string) => string[];
+  /** Real paths (symlinks resolved) of destinations handled so far this run. Each
+   * destination's real path is added; see `profileCopy` for who skips on them. */
+  handledRealPaths?: Set<string>;
+  /** The files are an extra Claude profile's copies: a destination resolving to a
+   * path in `handledRealPaths` is left alone and reported nowhere, and one that
+   * fails to read or write is reported as an `inaccessible` skip instead of
+   * throwing, so the hashes of the other writes still reach state. */
+  profileCopy?: boolean;
 }
 
 const TARGET_NAMES = Object.keys(DESCRIPTORS) as TargetName[];
 
 function sha256(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+/** `path` with every symlink resolved, including those of a not-yet-existing
+ * destination's existing ancestors. */
+function realDestPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(realDestPath(parent), basename(path));
+  }
 }
 
 /** What to do with one destination that has machine-owned keys: the exact content
@@ -175,9 +197,22 @@ export function installConfigFiles(
   const installed: string[] = [];
   const skippedDrift: SkippedDrift[] = [];
   const hashes: Record<string, string> = {};
+  const reportInaccessible = (relPath: string, err: unknown): void => {
+    if (!options.profileCopy) {
+      throw err;
+    }
+    skippedDrift.push({ relPath, reason: "inaccessible", detail: err instanceof Error ? err.message : String(err) });
+  };
 
   for (const file of files) {
     const dest = join(rootDir, file.relPath);
+    if (options.handledRealPaths) {
+      const real = realDestPath(dest);
+      if (options.profileCopy && options.handledRealPaths.has(real)) {
+        continue;
+      }
+      options.handledRealPaths.add(real);
+    }
     const keys = typeof file.content === "string" ? ownedKeysFor(file.relPath) : [];
     // Per-key ownership needs parseable text: the manifest loader already rejects
     // other extensions, so the kind check only guards a caller-supplied override.
@@ -208,7 +243,14 @@ export function installConfigFiles(
         }
         // Hash raw bytes so binary destinations compare correctly; for valid UTF-8
         // text this digests the same bytes the string form did.
-        if (sha256(readFileSync(dest)) !== recorded) {
+        let destBytes: Buffer;
+        try {
+          destBytes = readFileSync(dest);
+        } catch (err) {
+          reportInaccessible(file.relPath, err);
+          continue;
+        }
+        if (sha256(destBytes) !== recorded) {
           skippedDrift.push({ relPath: file.relPath, reason: "drifted" });
           continue;
         }
@@ -216,11 +258,19 @@ export function installConfigFiles(
       hash = sha256(content);
     }
 
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, content);
-    if (file.mode !== undefined) {
-      chmodSync(dest, file.mode);
+    try {
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content);
+      if (file.mode !== undefined) {
+        chmodSync(dest, file.mode);
+      }
+    } catch (err) {
+      reportInaccessible(file.relPath, err);
+      continue;
     }
+    // The write may have created the file a symlinked destination points at, which
+    // resolves differently now that it exists.
+    options.handledRealPaths?.add(realDestPath(dest));
     installed.push(file.relPath);
     hashes[file.relPath] = hash;
   }
@@ -253,7 +303,9 @@ export interface ConfigTargetOutcome {
   installed: string[];
   skippedDrift: SkippedDrift[];
   skippedMissingVar: { relPath: string; missing: string[] }[];
-  /** sha256 of the content written this run, keyed by relPath. */
+  /** sha256 of the content written this run, keyed by relPath for the config
+   * root and by absolute destination path for an extra Claude profile dir.
+   * `installed` and `skippedDrift` cover the config root only. */
   hashes: Record<string, string>;
   /** Absolute config-root directory the files were written under. */
   rootDir: string;
@@ -300,12 +352,19 @@ function resolveMcpSelection(all: McpConfig[], selection: string[] | undefined):
  * (machine-owned PRD behavior 12). Fixing or removing the destination is the only
  * way forward: `--force` deliberately will not overwrite it, since the machine's
  * owned keys cannot be read out of content that does not parse. */
-function driftHint(skip: SkippedDrift): string {
+function driftHint(skip: SkippedDrift, inProfile: boolean): string {
+  // `config capture` reads the default config root, so it can't take in a profile's copy.
+  const recovery = inProfile
+    ? "re-run with --force, or move the edit into the repo's config tree by hand"
+    : "capture it, or re-run with --force";
   if (skip.reason === "drifted") {
-    return "modified since last install — capture it, or re-run with --force";
+    return `modified since last install — ${recovery}`;
   }
   if (skip.reason === "unmanaged") {
-    return "exists but is not managed by ai-kit — capture it, or re-run with --force";
+    return `exists but is not managed by ai-kit — ${recovery}`;
+  }
+  if (skip.reason === "inaccessible") {
+    return `${skip.detail} — fix the destination, then re-run`;
   }
   return `${skip.detail} — fix or remove the destination file, then re-run (--force will not overwrite it)`;
 }
@@ -352,18 +411,30 @@ function writeConfigForTarget(
   }
 
   const ownedKeysFor = (relPath: string) => opts.machineOwned.ownedKeysFor(target, relPath);
-  const outcome = installConfigFiles(expandedFiles, rootDir, {
-    recordedHashes: opts.recordedHashes,
-    force: opts.force,
-    ownedKeysFor,
-  });
+  // Only the claude target fans out to profile dirs, so only it dedupes by real path.
+  const handledRealPaths = target === "claude" ? new Set<string>() : undefined;
+  const writeUnder = (
+    dir: string,
+    recordedHashes: Record<string, string>,
+    inProfile: boolean,
+  ): InstallConfigOutcome => {
+    const outcome = installConfigFiles(expandedFiles, dir, {
+      recordedHashes,
+      force: opts.force,
+      ownedKeysFor,
+      handledRealPaths,
+      profileCopy: inProfile,
+    });
+    for (const relPath of outcome.installed) {
+      log.success(`Installed config ${relPath} → ${dir}/${relPath}`);
+    }
+    for (const skip of outcome.skippedDrift) {
+      log.warn(`Skipped config ${skip.relPath} → ${dir}/${skip.relPath}: ${driftHint(skip, inProfile)}`);
+    }
+    return outcome;
+  };
 
-  for (const relPath of outcome.installed) {
-    log.success(`Installed config ${relPath} → ${rootDir}/${relPath}`);
-  }
-  for (const skip of outcome.skippedDrift) {
-    log.warn(`Skipped config ${skip.relPath} → ${rootDir}/${skip.relPath}: ${driftHint(skip)}`);
-  }
+  const outcome = writeUnder(rootDir, opts.recordedHashes, false);
   for (const skip of skippedMissingVar) {
     log.warn(
       `Skipped config ${skip.relPath} → ${rootDir}/${skip.relPath}: unset environment ` +
@@ -371,11 +442,33 @@ function writeConfigForTarget(
     );
   }
 
+  // The same files reach each extra Claude profile dir, drift-checked per
+  // destination: a profile's hashes are keyed by absolute destination path, which
+  // can never collide with the default root's relPath keys. A destination that
+  // resolves to a file already handled this run (a profile file or directory
+  // symlinked to `~/.claude`'s) is that same file, so it is neither written again
+  // nor reported, and records no hash of its own.
+  const hashes = { ...outcome.hashes };
+  if (target === "claude") {
+    for (const dir of claudeProfileDirs(opts.home, true)) {
+      const recorded: Record<string, string> = {};
+      for (const file of expandedFiles) {
+        const hash = opts.recordedHashes[join(dir, file.relPath)];
+        if (hash !== undefined) {
+          recorded[file.relPath] = hash;
+        }
+      }
+      for (const [relPath, hash] of Object.entries(writeUnder(dir, recorded, true).hashes)) {
+        hashes[join(dir, relPath)] = hash;
+      }
+    }
+  }
+
   return {
     installed: outcome.installed,
     skippedDrift: outcome.skippedDrift,
     skippedMissingVar,
-    hashes: outcome.hashes,
+    hashes,
     rootDir,
     hadFiles: files.length > 0,
     ownedKeysFor,

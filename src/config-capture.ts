@@ -58,8 +58,8 @@ function collectRelPaths(dir: string, prefix: string, out: string[]): void {
   }
 }
 
-function isBannedPath(target: TargetName, relPath: string): boolean {
-  return DESCRIPTORS[target].bannedConfigPaths.some((b) => relPath === b || relPath.startsWith(`${b}/`));
+function bannedEntry(target: TargetName, relPath: string): { path: string; holds: string } | undefined {
+  return DESCRIPTORS[target].bannedConfigPaths.find((b) => relPath === b.path || relPath.startsWith(`${b.path}/`));
 }
 
 /**
@@ -100,10 +100,11 @@ function patchToCapture(
 ): { capture: string[]; missing: string[] } {
   if (fileArg !== undefined) {
     const rel = normalizeFileArg(target, configRoot, fileArg);
-    if (isBannedPath(target, rel)) {
+    const banned = bannedEntry(target, rel);
+    if (banned) {
       throw new Error(
-        `--file ${fileArg} points inside ${target}'s "${rel.split("/")[0]}/" — ai-kit's own ` +
-          `skill-install output (runtime state), not shippable config. It is never captured.`,
+        `--file ${fileArg} points at ${target}'s "${banned.path}" — ${banned.holds} ` +
+          `(runtime state), not shippable config. It is never captured.`,
       );
     }
     const abs = join(configRoot, rel);
@@ -141,7 +142,7 @@ function patchToCapture(
 
   const union = new Set<string>();
   for (const rel of [...tracked, ...curated]) {
-    if (!isBannedPath(target, rel)) {
+    if (!bannedEntry(target, rel)) {
       union.add(rel);
     }
   }

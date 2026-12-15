@@ -49,7 +49,8 @@ export interface State {
   // "use the normalized hostname" (see machine.ts). Older state files lack it.
   machine?: string;
   // Absolute paths of extra Claude Code config dirs (`CLAUDE_CONFIG_DIR` profiles)
-  // whose `.claude.json` a global Claude install also merges MCP servers into.
+  // that a global Claude install writes MCP servers (`<dir>/.claude.json`) and the
+  // claude config files into, beside the defaults.
   // Absent means none. Set by `ai-kit config profiles` (see claude-profiles.ts).
   claudeProfiles?: string[];
   // MCP name → hash of the setup command ai-kit last ran successfully for it (see

@@ -77,7 +77,7 @@ function showHelp(): void {
     ai-kit config install [target] [--force]  Install harness config to a target (global; default all)
     ai-kit config capture [target] [--file p] Copy live machine config into the repo tree for git-diff review
     ai-kit config machine [name]              Set this machine's overlay name, or print the effective name
-    ai-kit config profiles [dir…] [--clear]   Set extra Claude profile dirs that get global MCPs, or print them
+    ai-kit config profiles [dir…] [--clear]   Set extra Claude profile dirs that get global MCPs and config, or print them
     ai-kit list                               List available skills and MCPs
     ai-kit sync                               Re-sync all tracked installations
     ai-kit watch                              Watch the repo and auto-sync on new commits

@@ -98,11 +98,11 @@ function assertNoBannedPaths(target: TargetName, files: ConfigFile[]): void {
     return;
   }
   for (const file of files) {
-    for (const bannedPath of banned) {
+    for (const { path: bannedPath, holds } of banned) {
       if (file.relPath === bannedPath || file.relPath.startsWith(`${bannedPath}/`)) {
         throw new Error(
-          `Refusing to ship config/${target}/${file.relPath}: "${bannedPath}/" under ${target}'s config is ` +
-            `ai-kit's own skill-install output (runtime state), not shippable config. Remove it from the config tree.`,
+          `Refusing to ship config/${target}/${file.relPath}: "${bannedPath}" under ${target}'s config is ` +
+            `${holds} (runtime state), not shippable config. Remove it from the config tree.`,
         );
       }
     }

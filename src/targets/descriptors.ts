@@ -22,9 +22,9 @@ export interface TargetDescriptor {
   supportsMcps: boolean;
   /**
    * Config-tree paths (relative to the config root) that must never be shipped
-   * as config — e.g. ai-kit's own skill-install output.
+   * or captured as config, each with the runtime state it holds instead.
    */
-  bannedConfigPaths: string[];
+  bannedConfigPaths: { path: string; holds: string }[];
 }
 
 export const DESCRIPTORS: Record<TargetName, TargetDescriptor> = {
@@ -42,7 +42,12 @@ export const DESCRIPTORS: Record<TargetName, TargetDescriptor> = {
     ],
     mcpManagedFiles: [],
     supportsMcps: true,
-    bannedConfigPaths: ["skills"],
+    bannedConfigPaths: [
+      { path: "skills", holds: "ai-kit's own skill-install output" },
+      // A profile dir's `.claude.json` is its live MCP and settings file, which the
+      // MCP installer merges into; shipping it would erase what the machine added.
+      { path: ".claude.json", holds: "a Claude profile's live MCP servers and settings" },
+    ],
   },
   codex: {
     name: "codex",
