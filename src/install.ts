@@ -1,5 +1,6 @@
 import { homedir } from "os";
 
+import { claudeProfileDirs } from "./claude-profiles";
 import type { Skill, McpConfig } from "./config";
 import { loadSkills, loadMcps } from "./config";
 import { configPhase, finalizeMcpManagedHashes, type ConfigTargetOutcome } from "./config-install";
@@ -14,7 +15,13 @@ import { DESCRIPTORS, type TargetName } from "./targets/descriptors";
 import { installOpencode } from "./targets/opencode";
 import { installPi } from "./targets/pi";
 
-type TargetInstaller = (skills: Skill[], mcps: McpConfig[], global: boolean, cwd: string) => void;
+type TargetInstaller = (
+  skills: Skill[],
+  mcps: McpConfig[],
+  global: boolean,
+  cwd: string,
+  claudeProfiles?: readonly string[],
+) => void;
 
 const TARGETS: Record<string, TargetInstaller> = {
   claude: installClaude,
@@ -90,6 +97,8 @@ export function install(target: string, options: InstallOptions): boolean {
 
 function installTarget(target: TargetName, options: InstallOptions, tree?: ConfigTree): boolean {
   const cwd = options.cwd || process.cwd();
+  const home = homedir();
+  const claudeProfiles = options.global && target === "claude" ? claudeProfileDirs(home, true) : undefined;
 
   // Config phase (global only, PRD behaviors 1, 2, 3, 11): write this target's
   // config files BEFORE the target installer's MCP merge so MCP sections land on
@@ -99,7 +108,7 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
   // config-only tree still installs.
   let configResult: ConfigTargetOutcome | undefined;
   if (options.global) {
-    configResult = configPhase(target, { home: homedir(), force: options.force, tree });
+    configResult = configPhase(target, { home, force: options.force, tree, claudeProfiles });
     if (target === "claude" && Object.keys(configResult.hashes).length > 0) {
       // Claude config files and MCP state use separate paths. Record the written
       // config even if the later MCP merge fails on a profile's live state.
@@ -199,13 +208,13 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
       mcps.filter((m) => !heldMcps.includes(m.name)),
       options.global,
       cwd,
+      claudeProfiles,
     );
   }
 
   // Prune orphans: names the snapshot recorded that this run did NOT install. Only
   // recorded names are ever deleted (ownership contract) — hand-placed skill dirs and
   // hand-added MCP servers are never in the snapshot, so they are never touched.
-  const home = homedir();
   const thisRunSkillNames = skills.map((s) => s.name);
   // A held MCP that ai-kit installed before stays owned: not pruned, still snapshotted.
   const thisRunMcpNames = [

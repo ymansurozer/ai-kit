@@ -207,6 +207,21 @@ describe("global install config phase", () => {
     expect(JSON.parse(readFileSync(profileMcps, "utf-8")).mcpServers[mcpName]).toBeDefined();
   });
 
+  test("a global Claude install with config files and MCPs warns about a missing profile once", () => {
+    const missing = join(homeDir, ".claude-missing");
+    const profile = join(homeDir, ".claude-work");
+    mkdirSync(profile);
+    saveClaudeProfilesTo(statePathFor(homeDir), [missing, profile]);
+
+    const result = runInstallFrom("claude", { global: true, skills: [], mcps: [mcpName] }, homeDir, configDir);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout.match(/Claude profile ~\/\.claude-missing does not exist/g)).toHaveLength(1);
+    expect(existsSync(missing)).toBe(false);
+    expect(existsSync(join(profile, "settings.json"))).toBe(true);
+    expect(existsSync(join(profile, ".claude.json"))).toBe(true);
+  });
+
   test("install all --global fans config out to every target", () => {
     const result = runInstallFrom("all", { global: true, skills: [], mcps: [mcpName] }, homeDir, configDir);
     expect(result.status).toBe(0);

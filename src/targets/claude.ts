@@ -10,11 +10,17 @@ import { configRootFor } from "./descriptors";
 import { mergeTargetConfig } from "./merge";
 import { installSkillsToDir } from "./shared";
 
-export function installClaude(skills: Skill[], mcps: McpConfig[], global: boolean, cwd: string): void {
+export function installClaude(
+  skills: Skill[],
+  mcps: McpConfig[],
+  global: boolean,
+  cwd: string,
+  profileDirs?: readonly string[],
+): void {
   if (global) {
     installSkillsToDir(skills, join(configRootFor("claude", homedir()), "skills"), "~/.claude/skills");
     cleanupOldCommandLayout(skills);
-    installMcpsGlobal(mcps, homedir());
+    installMcpsGlobal(mcps, homedir(), profileDirs);
   } else {
     installSkillsToDir(skills, join(cwd, ".agents", "skills"), ".agents/skills");
     installMcpsLocal(mcps, cwd);
@@ -125,10 +131,11 @@ export function stripClaudeMcpEntries(content: string, names: string[], sourcePa
  * Merge `mcps` into `<home>/.claude.json` and into the `.claude.json` of each
  * extra Claude profile dir listed in `home`'s state (see `claudeProfileDirs`).
  */
-export function installMcpsGlobal(mcps: McpConfig[], home: string): void {
-  // Resolved before the empty-run return, so a missing listed dir is reported
-  // whenever a global install reaches this installer, even one that publishes no MCPs.
-  const profileDirs = claudeProfileDirs(home, true);
+export function installMcpsGlobal(
+  mcps: McpConfig[],
+  home: string,
+  profileDirs: readonly string[] = claudeProfileDirs(home, true),
+): void {
   if (mcps.length === 0) {
     return;
   }

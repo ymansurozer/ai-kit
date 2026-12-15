@@ -419,6 +419,7 @@ function writeConfigForTarget(
     force: boolean;
     env: Record<string, string | undefined>;
     machineOwned: MachineOwnedKeys;
+    claudeProfiles?: readonly string[];
   },
 ): ConfigTargetOutcome {
   const rootDir = configRootFor(target, opts.home);
@@ -441,7 +442,7 @@ function writeConfigForTarget(
   const ownedKeysFor = (relPath: string) => opts.machineOwned.ownedKeysFor(target, relPath);
   // Only the claude target fans out to profile dirs, so only it dedupes by real path.
   const handledRealPaths = target === "claude" ? new Set<string>() : undefined;
-  const profileDirs = target === "claude" ? claudeProfileDirs(opts.home, true) : [];
+  const profileDirs = target === "claude" ? (opts.claudeProfiles ?? claudeProfileDirs(opts.home, true)) : [];
   const protectedRealPaths =
     target === "claude"
       ? new Set([opts.home, ...profileDirs].map((dir) => realDestPath(join(dir, ".claude.json"))))
@@ -519,6 +520,8 @@ export interface ConfigPhaseOptions {
   machine?: string;
   /** The tree already loaded and validated for a global install of all targets. */
   tree?: ConfigTree;
+  /** Profile directories already resolved by the global Claude install. */
+  claudeProfiles?: readonly string[];
 }
 
 /**
@@ -563,6 +566,7 @@ export function configPhase(target: TargetName, options: ConfigPhaseOptions): Co
     force: options.force ?? false,
     env,
     machineOwned,
+    claudeProfiles: options.claudeProfiles,
   });
 }
 
