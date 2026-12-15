@@ -1,6 +1,5 @@
 import { homedir } from "os";
 
-import { claudeProfileDirs } from "./claude-profiles";
 import type { Skill, McpConfig } from "./config";
 import { loadSkills, loadMcps } from "./config";
 import { configPhase, finalizeMcpManagedHashes, type ConfigTargetOutcome } from "./config-install";
@@ -98,7 +97,6 @@ export function install(target: string, options: InstallOptions): boolean {
 function installTarget(target: TargetName, options: InstallOptions, tree?: ConfigTree): boolean {
   const cwd = options.cwd || process.cwd();
   const home = homedir();
-  const claudeProfiles = options.global && target === "claude" ? claudeProfileDirs(home, true) : undefined;
 
   let skills = loadSkills();
   let mcps = loadMcps();
@@ -143,7 +141,7 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
   // can return early.
   let configResult: ConfigTargetOutcome | undefined;
   if (options.global) {
-    configResult = configPhase(target, { home, force: options.force, tree, claudeProfiles });
+    configResult = configPhase(target, { home, force: options.force, tree });
     if (target === "claude" && Object.keys(configResult.hashes).length > 0) {
       // Checkpoint the written config and the selection so sync can finish
       // after a failed MCP merge. Record the pruning snapshot after installation.
@@ -209,7 +207,7 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
       mcps.filter((m) => !heldMcps.includes(m.name)),
       options.global,
       cwd,
-      claudeProfiles,
+      configResult?.claudeProfiles,
     );
   }
 

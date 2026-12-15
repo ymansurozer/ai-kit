@@ -1,9 +1,9 @@
 import { existsSync, realpathSync, statSync } from "fs";
 import { homedir } from "os";
-import { join, resolve, sep } from "path";
+import { join, resolve } from "path";
 
 import { log } from "./log";
-import { readClaudeProfilesFrom, readStateFrom, saveClaudeProfilesTo, STATE_PATH, statePathFor } from "./state";
+import { readClaudeProfilesFrom, saveClaudeProfilesTo, STATE_PATH, statePathFor } from "./state";
 
 /** Resolve a profile dir argument to an absolute path: `~` and `~/…` against `home`, anything else against `cwd`. */
 export function resolveProfileDir(raw: string, home: string, cwd: string): string {
@@ -33,16 +33,15 @@ export function tildePath(path: string, home: string): string {
  * The extra Claude profile dirs a global install manages beside the defaults —
  * MCPs in `<dir>/.claude.json`, config files under `<dir>/`: the listed dirs from `home`'s state, minus `home`
  * itself (already the default destination). Skip missing dirs and collapse aliases,
- * preferring a listed path with recorded config hashes, then the first listed path.
+ * preferring a listed path with hashes for its config files, then the first listed path.
  */
 export function claudeProfileDirs(
   home: string,
   warnSkipped: boolean,
-  recordedHashes?: Record<string, string>,
+  config?: { relPaths: string[]; hashes: Record<string, string> },
 ): string[] {
-  const state = readStateFrom(statePathFor(home));
   const byRealPath = new Map<string, string[]>();
-  for (const dir of new Set(state.claudeProfiles ?? [])) {
+  for (const dir of new Set(readClaudeProfilesFrom(statePathFor(home)))) {
     if (resolve(dir) === resolve(home)) {
       continue;
     }
@@ -61,20 +60,13 @@ export function claudeProfileDirs(
     }
   }
 
-  const hashes =
-    recordedHashes ??
-    state.installations.find((i) => i.target === "claude" && i.global && i.path === undefined)?.configFiles;
-  const managedPaths = Object.keys(hashes ?? {});
   return [...byRealPath.values()].map((paths) => {
     const [first] = paths;
     if (paths.length === 1) {
       return first;
     }
     const keep =
-      paths.find((dir) => {
-        const prefix = join(dir, sep);
-        return managedPaths.some((path) => path.startsWith(prefix));
-      }) ?? first;
+      paths.find((dir) => config?.relPaths.some((path) => config.hashes[join(dir, path)] !== undefined)) ?? first;
     if (warnSkipped) {
       for (const dir of paths) {
         if (dir !== keep) {

@@ -328,6 +328,8 @@ export interface ConfigInstallOptions {
 /** The result of writing one target's config file set, before state is recorded.
  * Carries enough for the caller to re-hash mcp-managed files after an MCP merge. */
 export interface ConfigTargetOutcome {
+  /** Resolved Claude profiles for the config writes and subsequent MCP merge. */
+  claudeProfiles?: readonly string[];
   installed: string[];
   skippedDrift: SkippedDrift[];
   skippedMissingVar: { relPath: string; missing: string[] }[];
@@ -419,7 +421,6 @@ function writeConfigForTarget(
     force: boolean;
     env: Record<string, string | undefined>;
     machineOwned: MachineOwnedKeys;
-    claudeProfiles?: readonly string[];
   },
 ): ConfigTargetOutcome {
   const rootDir = configRootFor(target, opts.home);
@@ -442,12 +443,12 @@ function writeConfigForTarget(
   const ownedKeysFor = (relPath: string) => opts.machineOwned.ownedKeysFor(target, relPath);
   // Only the claude target fans out to profile dirs, so only it dedupes by real path.
   const handledRealPaths = target === "claude" ? new Set<string>() : undefined;
-  const profileDirs =
-    target === "claude" ? (opts.claudeProfiles ?? claudeProfileDirs(opts.home, true, opts.recordedHashes)) : [];
-  const protectedRealPaths =
+  const claudeProfiles =
     target === "claude"
-      ? new Set([opts.home, ...profileDirs].map((dir) => realDestPath(join(dir, ".claude.json"))))
+      ? claudeProfileDirs(opts.home, true, { relPaths: files.map((file) => file.relPath), hashes: opts.recordedHashes })
       : undefined;
+  const protectedRealPaths =
+    claudeProfiles && new Set([opts.home, ...claudeProfiles].map((dir) => realDestPath(join(dir, ".claude.json"))));
   const writeUnder = (
     dir: string,
     recordedHashes: Record<string, string>,
@@ -485,7 +486,7 @@ function writeConfigForTarget(
   // symlinked to `~/.claude`'s) is that same file, so it is neither written again
   // nor reported, and records no hash of its own.
   const hashes = { ...outcome.hashes };
-  for (const dir of profileDirs) {
+  for (const dir of claudeProfiles ?? []) {
     const recorded: Record<string, string> = {};
     for (const file of expandedFiles) {
       const hash = opts.recordedHashes[join(dir, file.relPath)];
@@ -499,6 +500,7 @@ function writeConfigForTarget(
   }
 
   return {
+    claudeProfiles,
     installed: outcome.installed,
     skippedDrift: outcome.skippedDrift,
     skippedMissingVar,
@@ -521,8 +523,6 @@ export interface ConfigPhaseOptions {
   machine?: string;
   /** The tree already loaded and validated for a global install of all targets. */
   tree?: ConfigTree;
-  /** Profile directories already resolved by the global Claude install. */
-  claudeProfiles?: readonly string[];
 }
 
 /**
@@ -545,21 +545,10 @@ export function configPhase(target: TargetName, options: ConfigPhaseOptions): Co
   const tree =
     options.tree ?? loadConfigTreeFrom(configDir, options.machine ?? resolveMachineFrom(statePath).name, [target]);
   const files = tree[target];
-  const rootDir = configRootFor(target, options.home);
 
-  if (files.length === 0) {
-    return {
-      installed: [],
-      skippedDrift: [],
-      skippedMissingVar: [],
-      hashes: {},
-      rootDir,
-      hadFiles: false,
-      ownedKeysFor: (relPath) => machineOwned.ownedKeysFor(target, relPath),
-    };
+  if (files.length > 0) {
+    log.heading(`Installing config to ${target} (global)`);
   }
-
-  log.heading(`Installing config to ${target} (global)`);
   const recordedHashes = findInstallationFrom(statePath, target, true, GLOBAL_PATH)?.configFiles ?? {};
   return writeConfigForTarget(target, files, {
     home: options.home,
@@ -567,7 +556,6 @@ export function configPhase(target: TargetName, options: ConfigPhaseOptions): Co
     force: options.force ?? false,
     env,
     machineOwned,
-    claudeProfiles: options.claudeProfiles,
   });
 }
 

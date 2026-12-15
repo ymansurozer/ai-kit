@@ -245,6 +245,31 @@ describe("global install config phase", () => {
     expect(hashes?.[join(profile, "settings.json")]).toBeUndefined();
   });
 
+  test("nested profile hashes do not displace a managed path when its alias is listed first", () => {
+    const profile = join(homeDir, ".claude-work");
+    const nested = join(profile, "nested");
+    const alias = join(homeDir, ".claude-alias");
+    const statePath = statePathFor(homeDir);
+    const options = { global: true, skills: [], mcps: [mcpName] };
+    mkdirSync(nested, { recursive: true });
+    saveClaudeProfilesTo(statePath, [profile, join(alias, "nested")]);
+    symlinkSync(profile, alias);
+    expect(runInstallFrom("claude", options, homeDir, configDir).status).toBe(0);
+
+    saveClaudeProfilesTo(statePath, [alias, profile, join(alias, "nested")]);
+    writeConfig("claude/settings.json", '{"model":"sonnet"}');
+    const result = runInstallFrom("claude", options, homeDir, configDir);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("Claude profile ~/.claude-alias resolves to the same directory as ~/.claude-work");
+    expect(result.stdout).not.toContain("Skipped config");
+    expect(result.stdout).toContain(`Installed MCP ${mcpName} → ~/.claude-work/.claude.json`);
+    expect(result.stdout).not.toContain(`Installed MCP ${mcpName} → ~/.claude-alias/.claude.json`);
+    for (const dir of [profile, nested]) {
+      expect(readFileSync(join(dir, "settings.json"), "utf-8")).toBe('{"model":"sonnet"}');
+    }
+  });
+
   test("install all --global fans config out to every target", () => {
     const result = runInstallFrom("all", { global: true, skills: [], mcps: [mcpName] }, homeDir, configDir);
     expect(result.status).toBe(0);
