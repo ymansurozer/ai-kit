@@ -2,7 +2,7 @@ import { existsSync, writeFileSync, readdirSync, rmSync } from "fs";
 import { homedir } from "os";
 import { join, dirname } from "path";
 
-import { claudeProfileDirs, tildePath } from "../claude-profiles";
+import { checkClaudeProfileDir, claudeProfileDirs, tildePath } from "../claude-profiles";
 import type { Skill, McpConfig } from "../config";
 import { parseJsonContent, readJsonFile } from "../json";
 import { log } from "../log";
@@ -98,10 +98,12 @@ function mergeMcpsIntoFile(mcps: McpConfig[], path: string, label: string): void
       "url",
       "headers",
     ]);
-    log.success(`Installed MCP ${mcp.name} → ${label}`);
   }
 
   writeFileSync(path, JSON.stringify(existing, null, 2) + "\n");
+  for (const mcp of mcps) {
+    log.success(`Installed MCP ${mcp.name} → ${label}`);
+  }
 }
 
 /**
@@ -141,6 +143,16 @@ export function installMcpsGlobal(
   }
   mergeMcpsIntoFile(mcps, join(home, ".claude.json"), "~/.claude.json");
   for (const dir of profileDirs) {
-    mergeMcpsIntoFile(mcps, join(dir, ".claude.json"), `${tildePath(dir, home)}/.claude.json`);
+    if (!checkClaudeProfileDir(dir, home, true)) {
+      continue;
+    }
+    try {
+      mergeMcpsIntoFile(mcps, join(dir, ".claude.json"), `${tildePath(dir, home)}/.claude.json`);
+    } catch (err) {
+      const code = err instanceof Error && "code" in err ? err.code : undefined;
+      if ((code !== "ENOENT" && code !== "ENOTDIR") || checkClaudeProfileDir(dir, home, true)) {
+        throw err;
+      }
+    }
   }
 }

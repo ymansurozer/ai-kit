@@ -225,6 +225,39 @@ describe("global install config phase", () => {
     expect(existsSync(join(profile, ".claude.json"))).toBe(true);
   });
 
+  test("a Claude profile that disappears during MCP setup is skipped with one warning", () => {
+    const gone = join(homeDir, ".claude-gone");
+    const moved = join(homeDir, "moved");
+    const kept = join(homeDir, ".claude-kept");
+    mkdirSync(gone);
+    mkdirSync(kept);
+    saveClaudeProfilesTo(statePathFor(homeDir), [gone, kept]);
+    writeFileSync(
+      mcpPath,
+      JSON.stringify({
+        config: { command: "true" },
+        setup: { command: "mv", args: [gone, moved], creates: moved },
+      }),
+    );
+
+    const result = run(
+      `import { install } from ${JSON.stringify(installUrl)};
+      delete process.env.AI_KIT_SKIP_MCP_SETUP;
+      process.exitCode = install("claude", ${JSON.stringify({ global: true, skills: [], mcps: [mcpName] })}) ? 0 : 1;`,
+      homeDir,
+      configDir,
+    );
+
+    expect(result.status).toBe(0);
+    expect(result.stdout.match(/Claude profile ~\/\.claude-gone does not exist/g)).toHaveLength(1);
+    expect(existsSync(gone)).toBe(false);
+    expect(existsSync(join(moved, "settings.json"))).toBe(true);
+    expect(existsSync(join(moved, ".claude.json"))).toBe(false);
+    for (const dir of [homeDir, kept]) {
+      expect(JSON.parse(readFileSync(join(dir, ".claude.json"), "utf-8")).mcpServers[mcpName]).toBeDefined();
+    }
+  });
+
   test("a global Claude install with no profile hashes uses the first path for config and MCPs", () => {
     const profile = join(homeDir, ".claude-work");
     const alias = join(homeDir, ".claude-alias");

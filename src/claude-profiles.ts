@@ -18,7 +18,7 @@ export function resolveProfileDir(raw: string, home: string, cwd: string): strin
 }
 
 function isDir(path: string): boolean {
-  return existsSync(path) && statSync(path).isDirectory();
+  return existsSync(path) && (statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false);
 }
 
 /** `path` with a leading `home` shown as `~`, for log lines. */
@@ -27,6 +27,16 @@ export function tildePath(path: string, home: string): string {
     return "~";
   }
   return path.startsWith(home + "/") ? "~" + path.slice(home.length) : path;
+}
+
+export function checkClaudeProfileDir(dir: string, home: string, warnMissing: boolean): boolean {
+  if (isDir(dir)) {
+    return true;
+  }
+  if (warnMissing) {
+    log.warn(`Claude profile ${tildePath(dir, home)} does not exist — skipped`);
+  }
+  return false;
 }
 
 /**
@@ -45,10 +55,7 @@ export function claudeProfileDirs(
     if (resolve(dir) === resolve(home)) {
       continue;
     }
-    if (!isDir(dir)) {
-      if (warnSkipped) {
-        log.warn(`Claude profile ${tildePath(dir, home)} does not exist — skipped`);
-      }
+    if (!checkClaudeProfileDir(dir, home, warnSkipped)) {
       continue;
     }
     const realPath = realpathSync(dir);
