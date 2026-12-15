@@ -1,14 +1,25 @@
 import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { createHash } from "crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+  rmSync,
+} from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { stripVTControlCharacters } from "util";
 
 import type { McpConfig } from "./config";
-import { installConfigFiles, configInstall, type ConfigInstallOptions } from "./config-install";
+import { installConfigFiles, configInstall, configPhase, type ConfigInstallOptions } from "./config-install";
 import { runMcpSetupsFrom } from "./mcp-setup";
 import { stripOwnedKeys } from "./owned-keys";
-import { readStateFrom, writeStateTo, saveMachineOverrideTo } from "./state";
+import { readStateFrom, writeStateTo, saveClaudeProfilesTo, saveMachineOverrideTo, statePathFor } from "./state";
 import { configRootFor } from "./targets/descriptors";
 
 describe("installConfigFiles", () => {
@@ -820,5 +831,137 @@ describe("configInstall with machine-owned keys", () => {
     writeConfig("claude/settings.json", JSON.stringify({ model: "opus", theme: "light" }));
     configInstall("claude", { home, configDir, statePath });
     expect(readDest("claude", "settings.json")).toBe(handEdited);
+  });
+});
+
+describe("config install across extra Claude profile dirs", () => {
+  let tmpDir: string;
+  let home: string;
+  let configDir: string;
+  let statePath: string;
+  let claudeRoot: string;
+  let profile: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "ai-kit-config-profiles-"));
+    home = join(tmpDir, "home");
+    configDir = join(tmpDir, "config");
+    // The profile list is read from the home's own state, as the MCP installer reads it.
+    statePath = statePathFor(home);
+    claudeRoot = configRootFor("claude", home);
+    profile = join(home, ".claude-work");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(profile);
+    saveClaudeProfilesTo(statePath, [profile]);
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function writeConfig(relPath: string, content: string): void {
+    const full = join(configDir, relPath);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, content);
+  }
+
+  /** Run a claude config install with `log` captured, returning everything it printed. */
+  function install(extra: Partial<ConfigInstallOptions> = {}): string {
+    const spy = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      configInstall("claude", { home, configDir, statePath, ...extra });
+      return stripVTControlCharacters(spy.mock.calls.map((c) => String(c[0])).join("\n"));
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  test("a listed profile dir receives every claude config file, and a re-run reports no drift", () => {
+    writeConfig("claude/CLAUDE.md", "# global");
+    writeConfig("claude/settings.json", '{"theme":"dark"}');
+    writeConfig("claude/agents/reviewer.md", "reviewer");
+
+    install();
+
+    for (const root of [claudeRoot, profile]) {
+      expect(readFileSync(join(root, "CLAUDE.md"), "utf-8")).toBe("# global");
+      expect(readFileSync(join(root, "settings.json"), "utf-8")).toBe('{"theme":"dark"}');
+      expect(readFileSync(join(root, "agents", "reviewer.md"), "utf-8")).toBe("reviewer");
+    }
+
+    writeConfig("claude/CLAUDE.md", "# global v2");
+    const output = install();
+    expect(output).not.toContain("Skipped");
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("# global v2");
+  });
+
+  test("a missing listed dir is skipped with a warning and never created", () => {
+    const missing = join(home, ".claude-gone");
+    saveClaudeProfilesTo(statePath, [profile, missing]);
+    writeConfig("claude/CLAUDE.md", "# global");
+
+    const output = install();
+
+    expect(output).toContain("Claude profile ~/.claude-gone does not exist — skipped");
+    expect(existsSync(missing)).toBe(false);
+    expect(readFileSync(join(claudeRoot, "CLAUDE.md"), "utf-8")).toBe("# global");
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("# global");
+  });
+
+  test("a destination symlinked to the ~/.claude file is written once and reports no drift", () => {
+    writeConfig("claude/settings.json", "v1");
+    writeConfig("claude/agents/reviewer.md", "r1");
+    // A machine whose profile links its files to the default dir: one file link,
+    // one directory link.
+    mkdirSync(join(claudeRoot, "agents"), { recursive: true });
+    symlinkSync(join(claudeRoot, "settings.json"), join(profile, "settings.json"));
+    symlinkSync(join(claudeRoot, "agents"), join(profile, "agents"));
+
+    const first = install();
+    writeConfig("claude/settings.json", "v2");
+    writeConfig("claude/agents/reviewer.md", "r2");
+    const second = install();
+
+    for (const output of [first, second]) {
+      expect(output).not.toContain(profile);
+      expect(output).not.toContain("Skipped");
+    }
+    expect(lstatSync(join(profile, "settings.json")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(profile, "agents")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(profile, "settings.json"), "utf-8")).toBe("v2");
+    expect(readFileSync(join(profile, "agents", "reviewer.md"), "utf-8")).toBe("r2");
+  });
+
+  test("a hand-edited profile copy reports drift and is overwritten only under --force", () => {
+    writeConfig("claude/CLAUDE.md", "v1");
+    install();
+    writeFileSync(join(profile, "CLAUDE.md"), "hand-edited");
+    writeConfig("claude/CLAUDE.md", "v2");
+
+    const output = install();
+
+    expect(output).toContain(`Skipped config CLAUDE.md → ${profile}/CLAUDE.md: modified since last install`);
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("hand-edited");
+    expect(readFileSync(join(claudeRoot, "CLAUDE.md"), "utf-8")).toBe("v2");
+
+    install({ force: true });
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("v2");
+    expect(install()).not.toContain("Skipped");
+  });
+
+  test("the global install's config phase writes the profile copies and returns their hashes", () => {
+    writeConfig("claude/CLAUDE.md", "# global");
+
+    const spy = spyOn(console, "log").mockImplementation(() => {});
+    let outcome: ReturnType<typeof configPhase>;
+    try {
+      outcome = configPhase("claude", { home, configDir, statePath });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("# global");
+    expect(Object.keys(outcome.hashes)).toEqual(["CLAUDE.md", join(profile, "CLAUDE.md")]);
   });
 });

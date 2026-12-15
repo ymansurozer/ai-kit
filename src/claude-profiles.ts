@@ -30,8 +30,8 @@ export function tildePath(path: string, home: string): string {
 }
 
 /**
- * The extra Claude profile dirs whose `.claude.json` a global install manages
- * beside `<home>/.claude.json`: the listed dirs from `home`'s state, minus `home`
+ * The extra Claude profile dirs a global install manages beside the defaults —
+ * MCPs in `<dir>/.claude.json`, config files under `<dir>/`: the listed dirs from `home`'s state, minus `home`
  * itself (already the default destination). A listed dir that doesn't exist is
  * skipped — with a warning when `warnMissing` — and never created.
  */
@@ -81,7 +81,7 @@ export function configProfiles(dirs: string[], options: ConfigProfilesOptions = 
   if (dirs.length === 0) {
     const stored = readClaudeProfilesFrom(statePath);
     if (stored.length === 0) {
-      log.info("No Claude profiles set — a global install writes MCPs to ~/.claude.json only");
+      log.info("No Claude profiles set — a global install writes to ~/.claude.json and ~/.claude only");
       return;
     }
     for (const dir of stored) {

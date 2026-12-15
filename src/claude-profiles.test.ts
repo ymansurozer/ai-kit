@@ -70,7 +70,7 @@ describe("configProfiles", () => {
 
   test("with no dirs and none set, says so", () => {
     configProfiles([], { statePath, home, cwd: home });
-    expect(logged).toEqual(["ℹ No Claude profiles set — a global install writes MCPs to ~/.claude.json only"]);
+    expect(logged).toEqual(["ℹ No Claude profiles set — a global install writes to ~/.claude.json and ~/.claude only"]);
   });
 
   test("a dir that doesn't exist is stored with a warning and not created", () => {

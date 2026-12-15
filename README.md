@@ -284,7 +284,7 @@ ai-kit config machine devbox     # pin an overlay name for this machine
 
 ### Extra Claude profiles
 
-A machine running several Claude Code profiles (each a `CLAUDE_CONFIG_DIR`) keeps MCP servers per profile, in `<dir>/.claude.json`. List the extra dirs and a global Claude install merges AI Kit's MCPs into each one as well as `~/.claude.json`:
+A machine running several Claude Code profiles (each a `CLAUDE_CONFIG_DIR`) keeps MCP servers and settings per profile. List the extra dirs and a global Claude install merges AI Kit's MCPs into each `<dir>/.claude.json` as well as `~/.claude.json`, and `config install` (or a global install) writes the claude config files into each dir as well as `~/.claude`:
 
 ```bash
 ai-kit config profiles ~/.claude-work ~/.claude-personal   # replace the list
@@ -292,7 +292,7 @@ ai-kit config profiles                                     # print it
 ai-kit config profiles --clear                             # empty it
 ```
 
-A listed dir that doesn't exist is skipped with a warning. Dropping a dir from the list leaves its `.claude.json` with whatever AI Kit last wrote there.
+A listed dir that doesn't exist is skipped with a warning. Each profile's config files are drift-checked on their own, so a hand-edited copy in one profile is skipped there unless `--force`. A profile file or directory symlinked to its `~/.claude` counterpart is the same file: it is written once, through `~/.claude`. Dropping a dir from the list leaves its `.claude.json` and config files with whatever AI Kit last wrote there.
 
 ### `${VAR}` expansion — resolved at install, not launch
 

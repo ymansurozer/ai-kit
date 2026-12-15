@@ -1,8 +1,9 @@
 import { createHash } from "crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { homedir } from "os";
-import { dirname, join } from "path";
+import { basename, dirname, join } from "path";
 
+import { claudeProfileDirs } from "./claude-profiles";
 import { loadMcps, type McpConfig } from "./config";
 import {
   defaultConfigDir,
@@ -53,12 +54,27 @@ export interface InstallConfigFilesOptions {
    * tree's manifest. Defaults to none, which keeps every flow byte-for-byte as it
    * was before machine-owned keys existed. */
   ownedKeysFor?: (relPath: string) => string[];
+  /** Real paths (symlinks resolved) of destinations an earlier call in the same
+   * run already handled. A destination resolving to one of them is left alone and
+   * reported nowhere; every other destination's real path is added. */
+  handledRealPaths?: Set<string>;
 }
 
 const TARGET_NAMES = Object.keys(DESCRIPTORS) as TargetName[];
 
 function sha256(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+/** `path` with every symlink resolved, including those of a not-yet-existing
+ * destination's existing ancestors. */
+function realDestPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(realDestPath(parent), basename(path));
+  }
 }
 
 /** What to do with one destination that has machine-owned keys: the exact content
@@ -178,6 +194,13 @@ export function installConfigFiles(
 
   for (const file of files) {
     const dest = join(rootDir, file.relPath);
+    if (options.handledRealPaths) {
+      const real = realDestPath(dest);
+      if (options.handledRealPaths.has(real)) {
+        continue;
+      }
+      options.handledRealPaths.add(real);
+    }
     const keys = typeof file.content === "string" ? ownedKeysFor(file.relPath) : [];
     // Per-key ownership needs parseable text: the manifest loader already rejects
     // other extensions, so the kind check only guards a caller-supplied override.
@@ -253,7 +276,9 @@ export interface ConfigTargetOutcome {
   installed: string[];
   skippedDrift: SkippedDrift[];
   skippedMissingVar: { relPath: string; missing: string[] }[];
-  /** sha256 of the content written this run, keyed by relPath. */
+  /** sha256 of the content written this run, keyed by relPath for the config
+   * root and by absolute destination path for an extra Claude profile dir.
+   * `installed` and `skippedDrift` cover the config root only. */
   hashes: Record<string, string>;
   /** Absolute config-root directory the files were written under. */
   rootDir: string;
@@ -352,18 +377,24 @@ function writeConfigForTarget(
   }
 
   const ownedKeysFor = (relPath: string) => opts.machineOwned.ownedKeysFor(target, relPath);
-  const outcome = installConfigFiles(expandedFiles, rootDir, {
-    recordedHashes: opts.recordedHashes,
-    force: opts.force,
-    ownedKeysFor,
-  });
+  const handledRealPaths = new Set<string>();
+  const writeUnder = (dir: string, recordedHashes: Record<string, string>): InstallConfigOutcome => {
+    const outcome = installConfigFiles(expandedFiles, dir, {
+      recordedHashes,
+      force: opts.force,
+      ownedKeysFor,
+      handledRealPaths,
+    });
+    for (const relPath of outcome.installed) {
+      log.success(`Installed config ${relPath} → ${dir}/${relPath}`);
+    }
+    for (const skip of outcome.skippedDrift) {
+      log.warn(`Skipped config ${skip.relPath} → ${dir}/${skip.relPath}: ${driftHint(skip)}`);
+    }
+    return outcome;
+  };
 
-  for (const relPath of outcome.installed) {
-    log.success(`Installed config ${relPath} → ${rootDir}/${relPath}`);
-  }
-  for (const skip of outcome.skippedDrift) {
-    log.warn(`Skipped config ${skip.relPath} → ${rootDir}/${skip.relPath}: ${driftHint(skip)}`);
-  }
+  const outcome = writeUnder(rootDir, opts.recordedHashes);
   for (const skip of skippedMissingVar) {
     log.warn(
       `Skipped config ${skip.relPath} → ${rootDir}/${skip.relPath}: unset environment ` +
@@ -371,11 +402,33 @@ function writeConfigForTarget(
     );
   }
 
+  // The same files reach each extra Claude profile dir, drift-checked per
+  // destination: a profile's hashes are keyed by absolute destination path, which
+  // can never collide with the default root's relPath keys. A destination that
+  // resolves to a file already handled this run (a profile file or directory
+  // symlinked to `~/.claude`'s) is that same file, so it is neither written again
+  // nor reported, and records no hash of its own.
+  const hashes = { ...outcome.hashes };
+  if (target === "claude") {
+    for (const dir of claudeProfileDirs(opts.home, true)) {
+      const prefix = dir + "/";
+      const recorded: Record<string, string> = {};
+      for (const [key, hash] of Object.entries(opts.recordedHashes)) {
+        if (key.startsWith(prefix)) {
+          recorded[key.slice(prefix.length)] = hash;
+        }
+      }
+      for (const [relPath, hash] of Object.entries(writeUnder(dir, recorded).hashes)) {
+        hashes[join(dir, relPath)] = hash;
+      }
+    }
+  }
+
   return {
     installed: outcome.installed,
     skippedDrift: outcome.skippedDrift,
     skippedMissingVar,
-    hashes: outcome.hashes,
+    hashes,
     rootDir,
     hadFiles: files.length > 0,
     ownedKeysFor,
