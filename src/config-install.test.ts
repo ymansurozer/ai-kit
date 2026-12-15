@@ -1046,6 +1046,22 @@ describe("config install across extra Claude profile dirs", () => {
     expect(readFileSync(dest, "utf-8")).toBe("v2");
   });
 
+  test("a later profile can write a destination the first profile failed to create", () => {
+    const second = join(home, ".claude-other");
+    const dest = join(second, "agents", "reviewer.md");
+    mkdirSync(second);
+    saveClaudeProfilesTo(statePath, [profile, second]);
+    symlinkSync(join(second, "agents"), join(profile, "agents"));
+    writeConfig("claude/agents/reviewer.md", "r1");
+
+    const output = install();
+
+    expect(output).toContain(`Skipped config agents/reviewer.md → ${profile}/agents/reviewer.md`);
+    expect(readFileSync(dest, "utf-8")).toBe("r1");
+    expect(readFileSync(join(profile, "agents", "reviewer.md"), "utf-8")).toBe("r1");
+    expect(readStateFrom(statePath).installations[0]?.configFiles?.[dest]).toBeDefined();
+  });
+
   test("two profile files linked to one file this install creates are written once", () => {
     const second = join(home, ".claude-other");
     const shared = join(tmpDir, "shared");

@@ -133,7 +133,12 @@ function resolveOwnedFile(
       return { write: { content: repoContent, hash: sha256(stripOwnedKeys(repoContent, keys, kind, label)) } };
     }
 
-    const destBytes = readFileSync(dest);
+    let destBytes: Buffer;
+    try {
+      destBytes = readFileSync(dest);
+    } catch (err) {
+      return { skip: { reason: "inaccessible", detail: err instanceof Error ? err.message : String(err) } };
+    }
     const destContent = destBytes.toString("utf-8");
     if (!force) {
       if (recorded === undefined) {
@@ -212,17 +217,20 @@ export function installConfigFiles(
   const installed: string[] = [];
   const skippedDrift: SkippedDrift[] = [];
   const hashes: Record<string, string> = {};
-  const reportInaccessible = (relPath: string, err: unknown): void => {
+  const reportInaccessible = (relPath: string, err: unknown, real: string | undefined): void => {
     if (!options.profileCopy) {
       throw err;
+    }
+    if (real !== undefined) {
+      options.handledRealPaths?.delete(real);
     }
     skippedDrift.push({ relPath, reason: "inaccessible", detail: err instanceof Error ? err.message : String(err) });
   };
 
   for (const file of files) {
     const dest = join(rootDir, file.relPath);
-    if (options.handledRealPaths || options.protectedRealPaths) {
-      const real = realDestPath(dest);
+    const real = options.handledRealPaths || options.protectedRealPaths ? realDestPath(dest) : undefined;
+    if (real !== undefined) {
       if (options.protectedRealPaths?.has(real)) {
         log.warn(`Skipped config ${file.relPath} → ${dest}: destination resolves to live Claude state at ${real}`);
         continue;
@@ -248,6 +256,9 @@ export function installConfigFiles(
         force,
       });
       if ("skip" in resolution) {
+        if (resolution.skip.reason === "inaccessible" && real !== undefined) {
+          options.handledRealPaths?.delete(real);
+        }
         skippedDrift.push({ relPath: file.relPath, ...resolution.skip });
         continue;
       }
@@ -266,7 +277,7 @@ export function installConfigFiles(
         try {
           destBytes = readFileSync(dest);
         } catch (err) {
-          reportInaccessible(file.relPath, err);
+          reportInaccessible(file.relPath, err, real);
           continue;
         }
         if (sha256(destBytes) !== recorded) {
@@ -281,7 +292,7 @@ export function installConfigFiles(
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, content);
     } catch (err) {
-      reportInaccessible(file.relPath, err);
+      reportInaccessible(file.relPath, err, real);
       continue;
     }
     // The write may have created the file a symlinked destination points at, which
