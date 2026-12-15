@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { createHash } from "crypto";
+import * as fs from "fs";
 import {
   existsSync,
   lstatSync,
@@ -146,6 +147,20 @@ describe("configInstall", () => {
     const state = readStateFrom(statePath);
     expect(state.installations).toHaveLength(1);
     expect(state.installations[0].target).toBe("claude");
+  });
+
+  test("a banned Claude overlay path only blocks installs that include Claude", () => {
+    writeConfig("@laptop/claude/.claude.json", "{}");
+    writeConfig("codex/AGENTS.md", "# codex");
+    const options = { home, configDir, statePath, machine: "laptop" };
+    const dest = join(configRootFor("codex", home), "AGENTS.md");
+
+    expect(() => configInstall("all", options)).toThrow(/Refusing to ship config\/claude\/\.claude\.json/);
+    expect(existsSync(dest)).toBe(false);
+    expect(existsSync(statePath)).toBe(false);
+
+    configInstall("codex", options);
+    expect(readFileSync(dest, "utf-8")).toBe("# codex");
   });
 
   test(".gitkeep placeholders in the tree are never installed", () => {
@@ -964,6 +979,57 @@ describe("config install across extra Claude profile dirs", () => {
     expect(existsSync(join(profile, "CLAUDE.md"))).toBe(false);
   });
 
+  test.each(["existing", "missing"])("leaves %s live Claude state behind a profile config symlink alone", (state) => {
+    const livePath = join(profile, ".claude.json");
+    const dest = join(profile, "settings.json");
+    const liveContent = '{"mcpServers":{"mine":{}}}';
+    if (state === "existing") {
+      writeFileSync(livePath, liveContent);
+    }
+    symlinkSync(".claude.json", dest);
+    writeConfig("claude/settings.json", '{"theme":"dark"}');
+
+    const output = install({ force: true });
+
+    expect(output).toContain(`Skipped config settings.json → ${dest}: destination resolves to live Claude state`);
+    expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+    if (state === "existing") {
+      expect(readFileSync(livePath, "utf-8")).toBe(liveContent);
+    } else {
+      expect(existsSync(livePath)).toBe(false);
+    }
+    expect(readStateFrom(statePath).installations[0]?.configFiles?.[dest]).toBeUndefined();
+    expect(readFileSync(join(claudeRoot, "settings.json"), "utf-8")).toBe('{"theme":"dark"}');
+  });
+
+  test.each([".claude.json", "state.json"])("resolves a relative symlink chain before checking %s", (name) => {
+    const other = join(home, ".claude-other");
+    const relay = join(profile, "relay");
+    const dest = join(other, name);
+    mkdirSync(join(other, "subdir"), { recursive: true });
+    mkdirSync(relay);
+    saveClaudeProfilesTo(statePath, [profile, other]);
+    symlinkSync("../../.claude-other/subdir", join(relay, "linked-dir"));
+    symlinkSync(`relay/linked-dir/../${name}`, join(profile, "settings.json"));
+    writeConfig("claude/settings.json", '{"theme":"dark"}');
+
+    if (name === ".claude.json") {
+      const output = install({ force: true });
+      expect(output).toContain(`destination resolves to live Claude state at ${join(fs.realpathSync(other), name)}`);
+      expect(existsSync(dest)).toBe(false);
+    } else {
+      // Collapsing ".." too early leads to this distinct live file.
+      const liveContent = '{"mcpServers":{"mine":{}}}';
+      writeFileSync(join(relay, name), liveContent);
+      symlinkSync(`relay/${name}`, join(profile, ".claude.json"));
+
+      const output = install({ force: true });
+      expect(output).not.toContain("Skipped config");
+      expect(readFileSync(dest, "utf-8")).toBe('{"theme":"dark"}');
+      expect(readFileSync(join(profile, ".claude.json"), "utf-8")).toBe(liveContent);
+    }
+  });
+
   test("a profile destination that cannot be written is reported, and the other writes' hashes still persist", () => {
     writeConfig("claude/CLAUDE.md", "v1");
     writeConfig("claude/agents/reviewer.md", "r1");
@@ -981,6 +1047,58 @@ describe("config install across extra Claude profile dirs", () => {
     expect(readFileSync(join(profile, "agents", "reviewer.md"), "utf-8")).toBe("r1");
   });
 
+  test("a profile chmod failure is reported separately and the written bytes remain managed", () => {
+    const dest = join(profile, "CLAUDE.md");
+    const chmod = fs.chmodSync;
+    const spy = spyOn(fs, "chmodSync").mockImplementation((path, mode) => {
+      if (path === dest) {
+        throw new Error("chmod denied");
+      }
+      chmod(path, mode);
+    });
+    writeConfig("claude/CLAUDE.md", "v1");
+
+    try {
+      const output = install();
+      expect(output).toContain(`Could not set config permissions on ${dest}: chmod denied`);
+      expect(output).not.toContain("Skipped config");
+      expect(readStateFrom(statePath).installations[0]?.configFiles?.[dest]).toBe(
+        createHash("sha256").update("v1").digest("hex"),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    writeConfig("claude/CLAUDE.md", "v2");
+    expect(install()).not.toContain("Skipped config");
+    expect(readFileSync(dest, "utf-8")).toBe("v2");
+  });
+
+  test("a later profile can create a shared file whose first route updates it on the next install", () => {
+    const second = join(home, ".claude-other");
+    const dest = join(second, "agents", "reviewer.md");
+    mkdirSync(second);
+    saveClaudeProfilesTo(statePath, [profile, second]);
+    symlinkSync(join(second, "agents"), join(profile, "agents"));
+    writeConfig("claude/agents/reviewer.md", "r1");
+
+    const output = install();
+
+    expect(output).toContain(`Skipped config agents/reviewer.md → ${profile}/agents/reviewer.md`);
+    expect(readFileSync(dest, "utf-8")).toBe("r1");
+    expect(readFileSync(join(profile, "agents", "reviewer.md"), "utf-8")).toBe("r1");
+    expect(readStateFrom(statePath).installations[0]?.configFiles?.[dest]).toBeDefined();
+
+    writeConfig("claude/agents/reviewer.md", "r2");
+    const retry = install();
+    expect(retry).not.toContain("Skipped config");
+    expect(retry).toContain(`Installed config agents/reviewer.md → ${profile}/agents/reviewer.md`);
+    expect(readFileSync(dest, "utf-8")).toBe("r2");
+    expect(
+      readStateFrom(statePath).installations[0]?.configFiles?.[join(profile, "agents", "reviewer.md")],
+    ).toBeUndefined();
+  });
+
   test("two profile files linked to one file this install creates are written once", () => {
     const second = join(home, ".claude-other");
     const shared = join(tmpDir, "shared");
@@ -996,6 +1114,59 @@ describe("config install across extra Claude profile dirs", () => {
     expect(output).not.toContain("Skipped");
     expect(output).not.toContain(second);
     expect(readFileSync(join(shared, "CLAUDE.md"), "utf-8")).toBe("# global");
+  });
+
+  test("an alias listed first cannot displace a managed profile directory", () => {
+    writeConfig("claude/CLAUDE.md", "v1");
+    install();
+
+    const alias = join(home, ".claude-alias");
+    symlinkSync(profile, alias);
+    saveClaudeProfilesTo(statePath, [alias, profile]);
+    writeConfig("claude/CLAUDE.md", "v2");
+
+    const output = install();
+
+    expect(output).toContain(
+      "Claude profile ~/.claude-work resolves to the same directory as ~/.claude-alias — skipped",
+    );
+    expect(output).not.toContain("Skipped config");
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("v2");
+    const state = readStateFrom(statePath);
+    expect(state.installations[0]?.configFiles?.[join(profile, "CLAUDE.md")]).toBe(
+      createHash("sha256").update("v2").digest("hex"),
+    );
+    expect(state.installations[0]?.configFiles?.[join(alias, "CLAUDE.md")]).toBeUndefined();
+    expect(state.claudeProfiles).toEqual([alias, profile]);
+  });
+
+  test("force adopts a legacy profile copy previously tracked only by its alias", () => {
+    const alias = join(home, ".claude-alias");
+    symlinkSync(profile, alias);
+    writeConfig("claude/CLAUDE.md", "repo");
+    const dest = join(profile, "CLAUDE.md");
+    writeFileSync(dest, "local");
+    writeStateTo(statePath, {
+      claudeProfiles: [alias],
+      installations: [
+        {
+          target: "claude",
+          global: true,
+          config: true,
+          configFiles: { [join(alias, "CLAUDE.md")]: createHash("sha256").update("local").digest("hex") },
+          installedAt: new Date().toISOString(),
+        },
+      ],
+    });
+
+    expect(install().match(/exists but is not managed by ai-kit/g)).toHaveLength(1);
+    expect(readFileSync(dest, "utf-8")).toBe("local");
+    install({ force: true });
+
+    writeConfig("claude/CLAUDE.md", "updated");
+    expect(install()).not.toContain("Skipped config");
+    expect(readFileSync(dest, "utf-8")).toBe("updated");
+    expect(readStateFrom(statePath).installations[0]?.configFiles?.[dest]).toBeDefined();
   });
 
   test("a listed profile dir that resolves to ~/.claude gets no second write or report", () => {

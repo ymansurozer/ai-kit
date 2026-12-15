@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "fs";
+import { existsSync, realpathSync, statSync } from "fs";
 import { homedir } from "os";
 import { resolve } from "path";
 
@@ -18,7 +18,7 @@ export function resolveProfileDir(raw: string, home: string, cwd: string): strin
 }
 
 function isDir(path: string): boolean {
-  return existsSync(path) && statSync(path).isDirectory();
+  return existsSync(path) && (statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false);
 }
 
 /** `path` with a leading `home` shown as `~`, for log lines. */
@@ -29,27 +29,53 @@ export function tildePath(path: string, home: string): string {
   return path.startsWith(home + "/") ? "~" + path.slice(home.length) : path;
 }
 
+export function checkClaudeProfileDir(dir: string, home: string, warnMissing: boolean): boolean {
+  if (isDir(dir)) {
+    return true;
+  }
+  if (warnMissing) {
+    log.warn(`Claude profile ${tildePath(dir, home)} does not exist — skipped`);
+  }
+  return false;
+}
+
+export interface ResolvedClaudeProfiles {
+  dirs: string[];
+  skippedMissing: boolean;
+}
+
 /**
  * The extra Claude profile dirs a global install manages beside the defaults —
  * MCPs in `<dir>/.claude.json`, config files under `<dir>/`: the listed dirs from `home`'s state, minus `home`
- * itself (already the default destination). A listed dir that doesn't exist is
- * skipped — with a warning when `warnMissing` — and never created.
+ * itself (already the default destination). Skip missing dirs and keep the first
+ * occurrence of each real directory.
  */
-export function claudeProfileDirs(home: string, warnMissing: boolean): string[] {
-  const dirs: string[] = [];
+export function claudeProfileDirs(home: string, warnSkipped: boolean): ResolvedClaudeProfiles {
+  const byRealPath = new Map<string, string>();
+  let skippedMissing = false;
+  const realHome = existsSync(home) ? realpathSync(home) : resolve(home);
   for (const dir of new Set(readClaudeProfilesFrom(statePathFor(home)))) {
     if (resolve(dir) === resolve(home)) {
       continue;
     }
-    if (!isDir(dir)) {
-      if (warnMissing) {
-        log.warn(`Claude profile ${tildePath(dir, home)} does not exist — skipped`);
-      }
+    if (!checkClaudeProfileDir(dir, home, warnSkipped)) {
+      skippedMissing = true;
       continue;
     }
-    dirs.push(dir);
+    const realPath = realpathSync(dir);
+    if (realPath === realHome) {
+      continue;
+    }
+    const first = byRealPath.get(realPath);
+    if (first === undefined) {
+      byRealPath.set(realPath, dir);
+    } else if (warnSkipped) {
+      log.warn(
+        `Claude profile ${tildePath(dir, home)} resolves to the same directory as ${tildePath(first, home)} — skipped`,
+      );
+    }
   }
-  return dirs;
+  return { dirs: [...byRealPath.keys()], skippedMissing };
 }
 
 export interface ConfigProfilesOptions {

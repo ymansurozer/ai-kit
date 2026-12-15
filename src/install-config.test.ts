@@ -1,12 +1,13 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, mkdtempSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync, mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pathToFileURL } from "url";
 
 import { stripOwnedKeys } from "./owned-keys";
+import { findInstallationFrom, saveClaudeProfilesTo, saveInstallationTo, statePathFor } from "./state";
 
 // The config phase rides the main `install` flow only on global installs, and both
 // it and the target installer's MCP merge write under the real home directory. These
@@ -38,6 +39,10 @@ function runInstallFrom(target: string, options: Record<string, unknown>, homeDi
 
 function runSyncFrom(homeDir: string, configDir: string) {
   return run(`import { sync } from ${JSON.stringify(syncUrl)};\nsync();`, homeDir, configDir);
+}
+
+function readClaudeMcpServers(dir: string) {
+  return JSON.parse(readFileSync(join(dir, ".claude.json"), "utf-8")).mcpServers;
 }
 
 describe("global install config phase", () => {
@@ -149,6 +154,219 @@ describe("global install config phase", () => {
     expect(readFileSync(join(homeDir, ".pi", "agent", "settings.json"), "utf-8")).toBe('{"theme":"dark"}');
     // Pi has no MCP destination anywhere.
     expect(existsSync(join(homeDir, ".codex", "config.toml"))).toBe(false);
+  });
+
+  test("a banned Claude path blocks all targets before writes, and other targets can install individually", () => {
+    writeConfig("claude/.claude.json", "{}");
+    const options = { global: true, skills: [], mcps: [mcpName] };
+    const all = runInstallFrom("all", options, homeDir, configDir);
+    expect(all.status).not.toBe(0);
+    expect(all.stderr).toContain("Refusing to ship config/claude/.claude.json");
+    expect(existsSync(join(homeDir, ".ai-kit"))).toBe(false);
+    expect(existsSync(join(homeDir, ".claude"))).toBe(false);
+
+    const destinations = [".codex/config.toml", ".pi/agent/settings.json", ".config/opencode/opencode.json"];
+    for (const dest of destinations) {
+      expect(existsSync(join(homeDir, dest))).toBe(false);
+    }
+
+    const selected = run(
+      `import { install } from ${JSON.stringify(installUrl)};
+      for (const target of ["codex", "pi", "opencode"]) install(target, ${JSON.stringify(options)});`,
+      homeDir,
+      configDir,
+    );
+    expect(selected.status).toBe(0);
+    for (const dest of destinations) {
+      expect(existsSync(join(homeDir, dest))).toBe(true);
+    }
+  });
+
+  test("Claude config hashes and requested MCPs survive a profile merge failure so sync can finish", () => {
+    const profile = join(homeDir, ".claude-work");
+    const statePath = statePathFor(homeDir);
+    const profileSettings = join(profile, "settings.json");
+    const profileMcps = join(profile, ".claude.json");
+    mkdirSync(profile);
+    saveClaudeProfilesTo(statePath, [profile]);
+    writeFileSync(profileMcps, "{ malformed");
+    const options = { global: true, skills: [], mcps: [mcpName] };
+
+    const failed = runInstallFrom("claude", options, homeDir, configDir);
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain(profileMcps);
+    const recorded = findInstallationFrom(statePath, "claude", true, undefined);
+    const hash = createHash("sha256").update('{"model":"opus"}').digest("hex");
+    expect(recorded?.configFiles).toEqual({ "settings.json": hash, [profileSettings]: hash });
+    expect(recorded?.skills).toEqual([]);
+    expect(recorded?.mcps).toEqual([mcpName]);
+    expect(recorded?.installedSkills).toBeUndefined();
+    expect(recorded?.installedMcps).toBeUndefined();
+
+    writeConfig("claude/settings.json", '{"model":"sonnet"}');
+    writeFileSync(profileMcps, "{}");
+    const retry = runSyncFrom(homeDir, configDir);
+    expect(retry.status).toBe(0);
+    expect(retry.stdout).not.toContain("Skipped config");
+    expect(readFileSync(profileSettings, "utf-8")).toBe('{"model":"sonnet"}');
+    expect(readFileSync(join(homeDir, ".claude/settings.json"), "utf-8")).toBe('{"model":"sonnet"}');
+    expect(JSON.parse(readFileSync(profileMcps, "utf-8")).mcpServers[mcpName]).toBeDefined();
+    expect(findInstallationFrom(statePath, "claude", true, undefined)?.installedMcps).toEqual([mcpName]);
+  });
+
+  test("a global Claude install with config files and MCPs warns about a missing profile once", () => {
+    const missing = join(homeDir, ".claude-missing");
+    const profile = join(homeDir, ".claude-work");
+    mkdirSync(profile);
+    saveClaudeProfilesTo(statePathFor(homeDir), [missing, profile]);
+
+    const result = runInstallFrom("claude", { global: true, skills: [], mcps: [mcpName] }, homeDir, configDir);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout.match(/Claude profile ~\/\.claude-missing does not exist/g)).toHaveLength(1);
+    expect(existsSync(missing)).toBe(false);
+    expect(existsSync(join(profile, "settings.json"))).toBe(true);
+    expect(existsSync(join(profile, ".claude.json"))).toBe(true);
+  });
+
+  test("a Claude profile skipped during MCP setup gets pending removals on the next sync", () => {
+    const gone = join(homeDir, ".claude-gone");
+    const moved = join(homeDir, "moved");
+    const kept = join(homeDir, ".claude-kept");
+    mkdirSync(gone);
+    mkdirSync(kept);
+    const statePath = statePathFor(homeDir);
+    saveClaudeProfilesTo(statePath, [gone, kept]);
+    saveInstallationTo(statePath, {
+      target: "claude",
+      global: true,
+      skills: [],
+      mcps: [mcpName],
+      installedMcps: ["retired"],
+      installedAt: new Date().toISOString(),
+    });
+    for (const dir of [homeDir, gone, kept]) {
+      writeFileSync(join(dir, ".claude.json"), '{"mcpServers":{"retired":{"command":"old"}}}');
+    }
+    writeFileSync(
+      mcpPath,
+      JSON.stringify({
+        config: { command: "true" },
+        setup: { command: "mv", args: [gone, moved] },
+      }),
+    );
+
+    const result = run(
+      `import { sync } from ${JSON.stringify(syncUrl)};
+      delete process.env.AI_KIT_SKIP_MCP_SETUP;
+      process.exitCode = sync() ? 0 : 1;`,
+      homeDir,
+      configDir,
+    );
+
+    expect(result.status).toBe(0);
+    expect(result.stdout.match(/Claude profile ~\/\.claude-gone does not exist/g)).toHaveLength(1);
+    expect(existsSync(gone)).toBe(false);
+    expect(existsSync(join(moved, "settings.json"))).toBe(true);
+    expect(readClaudeMcpServers(moved).retired).toBeDefined();
+    expect(readClaudeMcpServers(moved)[mcpName]).toBeUndefined();
+    for (const dir of [homeDir, kept]) {
+      expect(readClaudeMcpServers(dir)[mcpName]).toBeDefined();
+      expect(readClaudeMcpServers(dir).retired).toBeUndefined();
+    }
+    expect(findInstallationFrom(statePath, "claude", true, undefined)?.installedMcps).toEqual([mcpName, "retired"]);
+
+    renameSync(moved, gone);
+    expect(runSyncFrom(homeDir, configDir).status).toBe(0);
+    expect(readClaudeMcpServers(gone)[mcpName]).toBeDefined();
+    expect(readClaudeMcpServers(gone).retired).toBeUndefined();
+    expect(findInstallationFrom(statePath, "claude", true, undefined)?.installedMcps).toEqual([mcpName]);
+  });
+
+  test("a global Claude install collapses aliases and writes config and MCPs through the real path", () => {
+    const profile = join(homeDir, ".claude-work");
+    const alias = join(homeDir, ".claude-alias");
+    const statePath = statePathFor(homeDir);
+    mkdirSync(profile);
+    symlinkSync(profile, alias);
+    saveClaudeProfilesTo(statePath, [alias, profile]);
+
+    const result = runInstallFrom("claude", { global: true, skills: [], mcps: [mcpName] }, homeDir, configDir);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout.match(/resolves to the same directory/g)).toHaveLength(1);
+    expect(result.stdout).toContain("Claude profile ~/.claude-work resolves to the same directory as ~/.claude-alias");
+    expect(result.stdout).toContain(`Installed MCP ${mcpName} → ~/.claude-work/.claude.json`);
+    expect(result.stdout).not.toContain(`Installed MCP ${mcpName} → ~/.claude-alias/.claude.json`);
+    const hashes = findInstallationFrom(statePath, "claude", true, undefined)?.configFiles;
+    expect(hashes?.[join(alias, "settings.json")]).toBeUndefined();
+    expect(hashes?.[join(profile, "settings.json")]).toBeDefined();
+  });
+
+  test("a new nested repo file leaves a listed nested profile managed by its own copy", () => {
+    const profile = join(homeDir, ".claude-work");
+    const nested = join(profile, "nested");
+    const alias = join(homeDir, ".claude-alias");
+    const statePath = statePathFor(homeDir);
+    const options = { global: true, skills: [], mcps: [mcpName] };
+    mkdirSync(nested, { recursive: true });
+    saveClaudeProfilesTo(statePath, [profile, join(alias, "nested")]);
+    symlinkSync(profile, alias);
+    expect(runInstallFrom("claude", options, homeDir, configDir).status).toBe(0);
+
+    saveClaudeProfilesTo(statePath, [alias, profile, join(alias, "nested")]);
+    writeConfig("claude/settings.json", '{"model":"sonnet"}');
+    writeConfig("claude/nested/settings.json", '{"model":"haiku"}');
+    const result = runInstallFrom("claude", options, homeDir, configDir);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("Claude profile ~/.claude-work resolves to the same directory as ~/.claude-alias");
+    expect(result.stdout).not.toContain("Skipped config");
+    expect(result.stdout).toContain(`Installed MCP ${mcpName} → ~/.claude-work/.claude.json`);
+    expect(result.stdout).not.toContain(`Installed MCP ${mcpName} → ~/.claude-alias/.claude.json`);
+    for (const dir of [profile, nested]) {
+      expect(readFileSync(join(dir, "settings.json"), "utf-8")).toBe('{"model":"sonnet"}');
+    }
+    expect(readFileSync(join(homeDir, ".claude", "nested", "settings.json"), "utf-8")).toBe('{"model":"haiku"}');
+  });
+
+  test("sync replaces the retired MCP in a real profile after its listed alias disappears", () => {
+    const profile = join(homeDir, ".claude-work");
+    const alias = join(homeDir, ".claude-alias");
+    const statePath = statePathFor(homeDir);
+    mkdirSync(profile);
+    symlinkSync(profile, alias);
+    saveClaudeProfilesTo(statePath, [alias, profile]);
+    saveInstallationTo(statePath, {
+      target: "claude",
+      global: true,
+      skills: [],
+      mcps: [mcpName],
+      installedMcps: ["retired"],
+      installedAt: new Date().toISOString(),
+    });
+    writeFileSync(join(profile, ".claude.json"), '{"mcpServers":{"retired":{"command":"old"}}}');
+    writeFileSync(
+      mcpPath,
+      JSON.stringify({
+        config: { command: "true" },
+        setup: { command: "unlink", args: [alias] },
+      }),
+    );
+
+    const result = run(
+      `import { sync } from ${JSON.stringify(syncUrl)};
+      delete process.env.AI_KIT_SKIP_MCP_SETUP;
+      process.exitCode = sync() ? 0 : 1;`,
+      homeDir,
+      configDir,
+    );
+
+    expect(result.status).toBe(0);
+    expect(existsSync(alias)).toBe(false);
+    const servers = readClaudeMcpServers(profile);
+    expect(servers[mcpName]).toBeDefined();
+    expect(servers.retired).toBeUndefined();
   });
 
   test("install all --global fans config out to every target", () => {

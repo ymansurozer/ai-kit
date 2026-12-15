@@ -3,6 +3,7 @@ import { homedir } from "os";
 import type { Skill, McpConfig } from "./config";
 import { loadSkills, loadMcps } from "./config";
 import { configPhase, finalizeMcpManagedHashes, type ConfigTargetOutcome } from "./config-install";
+import { loadConfigTree, type ConfigTree } from "./config-tree";
 import { log } from "./log";
 import { runMcpSetups } from "./mcp-setup";
 import { pruneMcps, pruneSkills } from "./prune";
@@ -13,7 +14,13 @@ import { DESCRIPTORS, type TargetName } from "./targets/descriptors";
 import { installOpencode } from "./targets/opencode";
 import { installPi } from "./targets/pi";
 
-type TargetInstaller = (skills: Skill[], mcps: McpConfig[], global: boolean, cwd: string) => void;
+type TargetInstaller = (
+  skills: Skill[],
+  mcps: McpConfig[],
+  global: boolean,
+  cwd: string,
+  claudeProfiles?: readonly string[],
+) => boolean | void;
 
 const TARGETS: Record<string, TargetInstaller> = {
   claude: installClaude,
@@ -38,7 +45,7 @@ export interface InstallOptions {
 
 /**
  * Warn about requested skill/MCP names that don't exist in the repo exactly
- * once, before the `all` fan-out calls `install()` per target — otherwise each
+ * once, before the `all` fan-out installs each target — otherwise each
  * target re-resolves the same cherry-picked selection and warns again, so one
  * typo would log 4x.
  */
@@ -71,10 +78,11 @@ function warnNotFoundOnce(options: InstallOptions): void {
  */
 export function install(target: string, options: InstallOptions): boolean {
   if (target === "all") {
+    const tree = options.global ? loadConfigTree() : undefined;
     warnNotFoundOnce(options);
     let complete = true;
-    for (const t of Object.keys(TARGETS)) {
-      complete = install(t, { ...options, suppressNotFoundWarnings: true }) && complete;
+    for (const t of Object.keys(TARGETS) as TargetName[]) {
+      complete = installTarget(t, { ...options, suppressNotFoundWarnings: true }, tree) && complete;
     }
     return complete;
   }
@@ -83,18 +91,12 @@ export function install(target: string, options: InstallOptions): boolean {
     throw new Error(`Unknown target: ${target}. Available: ${Object.keys(TARGETS).join(", ")}, all`);
   }
 
-  const cwd = options.cwd || process.cwd();
+  return installTarget(target as TargetName, options);
+}
 
-  // Config phase (global only, PRD behaviors 1, 2, 3, 11): write this target's
-  // config files BEFORE the target installer's MCP merge so MCP sections land on
-  // top of the config file and the recorded hash covers the final content
-  // (behavior 10). Falls out of the descriptor tree — Pi installs config even
-  // though it gets no MCPs. Runs before the skills/MCPs early-return so a
-  // config-only tree still installs.
-  let configResult: ConfigTargetOutcome | undefined;
-  if (options.global) {
-    configResult = configPhase(target as TargetName, { home: homedir(), force: options.force });
-  }
+function installTarget(target: TargetName, options: InstallOptions, tree?: ConfigTree): boolean {
+  const cwd = options.cwd || process.cwd();
+  const home = homedir();
 
   let skills = loadSkills();
   let mcps = loadMcps();
@@ -127,9 +129,33 @@ export function install(target: string, options: InstallOptions): boolean {
     mcps = filtered;
   }
 
-  const t = target as TargetName;
-  const supportsMcps = DESCRIPTORS[t].supportsMcps;
+  const supportsMcps = DESCRIPTORS[target].supportsMcps;
   const installedMcps = supportsMcps ? mcps : [];
+
+  // An omitted selection follows additions to the repo on sync. An explicit
+  // selection keeps the requested names that resolved. Pi only installs skills.
+  const recordedSkills = options.skills ? skills.map((s) => s.name) : undefined;
+  const recordedMcps = options.mcps ? installedMcps.map((m) => m.name) : supportsMcps ? undefined : [];
+
+  // Write global config before the MCP merge and before a config-only install
+  // can return early.
+  let configResult: ConfigTargetOutcome | undefined;
+  if (options.global) {
+    configResult = configPhase(target, { home, force: options.force, tree });
+    if (target === "claude" && Object.keys(configResult.hashes).length > 0) {
+      // Checkpoint the written config and the selection so sync can finish
+      // after a failed MCP merge. Record the pruning snapshot after installation.
+      saveInstallation({
+        target,
+        global: true,
+        config: true,
+        skills: recordedSkills,
+        mcps: recordedMcps,
+        configFiles: configResult.hashes,
+        installedAt: new Date().toISOString(),
+      });
+    }
+  }
 
   log.heading(`Installing to ${target}${options.global ? " (global)" : ""}`);
 
@@ -175,19 +201,21 @@ export function install(target: string, options: InstallOptions): boolean {
   }
   const publishedMcps = installedMcps.filter((m) => !heldMcps.includes(m.name));
 
+  let skippedProfileMerge = false;
   if (!nothingToInstall) {
-    TARGETS[target](
-      skills,
-      mcps.filter((m) => !heldMcps.includes(m.name)),
-      options.global,
-      cwd,
-    );
+    skippedProfileMerge =
+      TARGETS[target](
+        skills,
+        mcps.filter((m) => !heldMcps.includes(m.name)),
+        options.global,
+        cwd,
+        configResult?.claudeProfiles?.dirs,
+      ) === true;
   }
 
   // Prune orphans: names the snapshot recorded that this run did NOT install. Only
   // recorded names are ever deleted (ownership contract) — hand-placed skill dirs and
   // hand-added MCP servers are never in the snapshot, so they are never touched.
-  const home = homedir();
   const thisRunSkillNames = skills.map((s) => s.name);
   // A held MCP that ai-kit installed before stays owned: not pruned, still snapshotted.
   const thisRunMcpNames = [
@@ -196,20 +224,13 @@ export function install(target: string, options: InstallOptions): boolean {
   ];
   const pruneSkillNames = (priorSkills ?? []).filter((n) => !thisRunSkillNames.includes(n));
   const pruneMcpNames = (priorMcps ?? []).filter((n) => !thisRunMcpNames.includes(n));
-  pruneSkills(t, options.global, cwd, home, pruneSkillNames);
-  pruneMcps(t, options.global, cwd, home, pruneMcpNames);
+  pruneSkills(target, options.global, cwd, home, pruneSkillNames);
+  const skippedProfilePrune = pruneMcps(target, options.global, cwd, home, pruneMcpNames, configResult?.claudeProfiles);
 
   // Re-hash mcp-managed destination files the config phase wrote, now that the MCP
   // merge AND the prune above have run, so the recorded hash covers the final
   // content (behavior 10) and a pruned MCP entry does not read back as self-drift.
-  const configFiles = configResult ? finalizeMcpManagedHashes(t, configResult) : undefined;
-
-  // Record the SELECTION, not the resolved snapshot: a full install (no --skills/
-  // --mcps) records `undefined` so sync re-scans the repo each cycle and picks up
-  // additions/removals; a cherry-picked install records its explicit list. Pi has
-  // no MCP support, so its mcps selection is permanently empty, not "all".
-  const recordedSkills = options.skills ? skills.map((s) => s.name) : undefined;
-  const recordedMcps = options.mcps ? installedMcps.map((m) => m.name) : supportsMcps ? undefined : [];
+  const configFiles = configResult ? finalizeMcpManagedHashes(target, configResult) : undefined;
 
   saveInstallation({
     target,
@@ -217,10 +238,10 @@ export function install(target: string, options: InstallOptions): boolean {
     path: installPath,
     skills: recordedSkills,
     mcps: recordedMcps,
-    // The pruning snapshot: the exact names installed this run, replaced wholesale
-    // so the next run's prune set is `this snapshot − that run's installed names`.
     installedSkills: thisRunSkillNames,
-    installedMcps: thisRunMcpNames,
+    // Keep pending removals in the pruning snapshot until every listed profile is reachable.
+    installedMcps:
+      skippedProfileMerge || skippedProfilePrune ? [...thisRunMcpNames, ...pruneMcpNames] : thisRunMcpNames,
     // Mark every global install as config-bearing so config-only and full
     // installs look alike to sync (config sticks across saves in state).
     config: options.global || undefined,

@@ -1,9 +1,9 @@
 import { createHash } from "crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "fs";
 import { homedir } from "os";
-import { basename, dirname, join } from "path";
+import { basename, dirname, isAbsolute, join, sep } from "path";
 
-import { claudeProfileDirs } from "./claude-profiles";
+import { claudeProfileDirs, type ResolvedClaudeProfiles } from "./claude-profiles";
 import { loadMcps, type McpConfig } from "./config";
 import {
   defaultConfigDir,
@@ -11,6 +11,7 @@ import {
   expandsPlaceholders,
   loadConfigTreeFrom,
   type ConfigFile,
+  type ConfigTree,
 } from "./config-tree";
 import { log } from "./log";
 import { resolveMachineFrom } from "./machine";
@@ -27,7 +28,7 @@ import { mergeOpencodeMcpsGlobal } from "./targets/opencode";
  * it exists but ai-kit has never managed it (adoption case, PRD behavior 8), or —
  * for a file with machine-owned keys — it cannot be parsed, so neither the drift
  * comparison nor the splice can run (machine-owned PRD behavior 12). `inaccessible`
- * is a profile copy's destination that failed to read or write (see `profileCopy`). */
+ * covers a destination that failed to read or write. */
 export type DriftReason = "drifted" | "unmanaged" | "corrupt" | "inaccessible";
 
 /** One destination left alone this run, with the reason it was skipped. `detail`
@@ -42,8 +43,7 @@ export interface SkippedDrift {
 export interface InstallConfigOutcome {
   installed: string[];
   skippedDrift: SkippedDrift[];
-  /** sha256 of the content written this run, keyed by relPath — entries for
-   * written files only, so callers can merge them over previously recorded hashes. */
+  /** sha256 of written content, keyed by relPath or by real path for profile copies. */
   hashes: Record<string, string>;
 }
 
@@ -56,14 +56,14 @@ export interface InstallConfigFilesOptions {
    * tree's manifest. Defaults to none, which keeps every flow byte-for-byte as it
    * was before machine-owned keys existed. */
   ownedKeysFor?: (relPath: string) => string[];
-  /** Real paths (symlinks resolved) of destinations handled so far this run. Each
-   * destination's real path is added; see `profileCopy` for who skips on them. */
-  handledRealPaths?: Set<string>;
-  /** The files are an extra Claude profile's copies: a destination resolving to a
-   * path in `handledRealPaths` is left alone and reported nowhere, and one that
-   * fails to read or write is reported as an `inaccessible` skip instead of
-   * throwing, so the hashes of the other writes still reach state. */
-  profileCopy?: boolean;
+  /** Default Claude destinations use relative hash keys. Track their real paths
+   * separately so profile copies never write or report to the same file again. */
+  defaultRealPaths?: Set<string>;
+  /** Resolved paths of live Claude state files, which config writes must skip. */
+  protectedRealPaths?: ReadonlySet<string>;
+  /** Shared output hashes for profile copies. A real destination is assigned a
+   * key only after a successful write. Profile read/write errors report a skip. */
+  profileHashes?: Record<string, string>;
 }
 
 const TARGET_NAMES = Object.keys(DESCRIPTORS) as TargetName[];
@@ -74,13 +74,36 @@ function sha256(content: string | Buffer): string {
 
 /** `path` with every symlink resolved, including those of a not-yet-existing
  * destination's existing ancestors. */
-function realDestPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    const parent = dirname(path);
-    return parent === path ? path : join(realDestPath(parent), basename(path));
+function realDestPath(path: string, seen = new Set<string>()): string {
+  // Bun normalizes literal ".." components before realpath; resolve those
+  // components only after looking up their parents.
+  if (!path.split(/[\\/]/).includes("..")) {
+    try {
+      return realpathSync(path);
+    } catch {
+      // Resolve the missing portion relative to its deepest existing ancestor.
+    }
   }
+  const parent = dirname(path);
+  if (parent === path) {
+    return path;
+  }
+  const realParent = realDestPath(parent, seen);
+  const candidate = join(realParent, basename(path));
+  if (seen.has(candidate)) {
+    return candidate;
+  }
+  let link: string;
+  try {
+    link = readlinkSync(candidate);
+  } catch {
+    return candidate;
+  }
+  seen.add(candidate);
+  const target = isAbsolute(link) ? link : `${realParent}${sep}${link}`;
+  const realTarget = realDestPath(target, seen);
+  seen.delete(candidate);
+  return realTarget;
 }
 
 /** What to do with one destination that has machine-owned keys: the exact content
@@ -118,7 +141,12 @@ function resolveOwnedFile(
       return { write: { content: repoContent, hash: sha256(stripOwnedKeys(repoContent, keys, kind, label)) } };
     }
 
-    const destBytes = readFileSync(dest);
+    let destBytes: Buffer;
+    try {
+      destBytes = readFileSync(dest);
+    } catch (err) {
+      return { skip: { reason: "inaccessible", detail: err instanceof Error ? err.message : String(err) } };
+    }
     const destContent = destBytes.toString("utf-8");
     if (!force) {
       if (recorded === undefined) {
@@ -196,9 +224,10 @@ export function installConfigFiles(
   const ownedKeysFor = options.ownedKeysFor ?? (() => []);
   const installed: string[] = [];
   const skippedDrift: SkippedDrift[] = [];
-  const hashes: Record<string, string> = {};
+  const hashes = options.profileHashes ?? {};
+  const profileCopy = options.profileHashes !== undefined;
   const reportInaccessible = (relPath: string, err: unknown): void => {
-    if (!options.profileCopy) {
+    if (!profileCopy) {
       throw err;
     }
     skippedDrift.push({ relPath, reason: "inaccessible", detail: err instanceof Error ? err.message : String(err) });
@@ -206,13 +235,19 @@ export function installConfigFiles(
 
   for (const file of files) {
     const dest = join(rootDir, file.relPath);
-    if (options.handledRealPaths) {
-      const real = realDestPath(dest);
-      if (options.profileCopy && options.handledRealPaths.has(real)) {
+    const real = profileCopy || options.defaultRealPaths || options.protectedRealPaths ? realDestPath(dest) : dest;
+    if (options.protectedRealPaths?.has(real)) {
+      log.warn(`Skipped config ${file.relPath} → ${dest}: destination resolves to live Claude state at ${real}`);
+      continue;
+    }
+    if (profileCopy) {
+      if (options.defaultRealPaths?.has(real) || Object.hasOwn(hashes, real)) {
         continue;
       }
-      options.handledRealPaths.add(real);
+    } else {
+      options.defaultRealPaths?.add(real);
     }
+    const hashKey = profileCopy ? real : file.relPath;
     const keys = typeof file.content === "string" ? ownedKeysFor(file.relPath) : [];
     // Per-key ownership needs parseable text: the manifest loader already rejects
     // other extensions, so the kind check only guards a caller-supplied override.
@@ -225,7 +260,7 @@ export function installConfigFiles(
         keys,
         kind,
         label: file.relPath,
-        recorded: recordedHashes[file.relPath],
+        recorded: recordedHashes[hashKey],
         force,
       });
       if ("skip" in resolution) {
@@ -236,7 +271,7 @@ export function installConfigFiles(
       hash = resolution.write.hash;
     } else {
       if (!force && existsSync(dest)) {
-        const recorded = recordedHashes[file.relPath];
+        const recorded = recordedHashes[hashKey];
         if (recorded === undefined) {
           skippedDrift.push({ relPath: file.relPath, reason: "unmanaged" });
           continue;
@@ -261,18 +296,24 @@ export function installConfigFiles(
     try {
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, content);
-      if (file.mode !== undefined) {
-        chmodSync(dest, file.mode);
-      }
     } catch (err) {
       reportInaccessible(file.relPath, err);
       continue;
     }
-    // The write may have created the file a symlinked destination points at, which
-    // resolves differently now that it exists.
-    options.handledRealPaths?.add(realDestPath(dest));
     installed.push(file.relPath);
-    hashes[file.relPath] = hash;
+    hashes[hashKey] = hash;
+
+    if (file.mode !== undefined) {
+      try {
+        chmodSync(dest, file.mode);
+      } catch (err) {
+        if (!profileCopy) {
+          throw err;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        log.warn(`Could not set config permissions on ${dest}: ${detail}`);
+      }
+    }
   }
 
   return { installed, skippedDrift, hashes };
@@ -300,6 +341,8 @@ export interface ConfigInstallOptions {
 /** The result of writing one target's config file set, before state is recorded.
  * Carries enough for the caller to re-hash mcp-managed files after an MCP merge. */
 export interface ConfigTargetOutcome {
+  /** Resolved Claude profiles for the config writes and subsequent MCP merge. */
+  claudeProfiles?: ResolvedClaudeProfiles;
   installed: string[];
   skippedDrift: SkippedDrift[];
   skippedMissingVar: { relPath: string; missing: string[] }[];
@@ -411,30 +454,36 @@ function writeConfigForTarget(
   }
 
   const ownedKeysFor = (relPath: string) => opts.machineOwned.ownedKeysFor(target, relPath);
-  // Only the claude target fans out to profile dirs, so only it dedupes by real path.
-  const handledRealPaths = target === "claude" ? new Set<string>() : undefined;
+  const defaultRealPaths = target === "claude" ? new Set<string>() : undefined;
+  const claudeProfiles = target === "claude" ? claudeProfileDirs(opts.home, true) : undefined;
+  const protectedRealPaths =
+    claudeProfiles &&
+    new Set([opts.home, ...claudeProfiles.dirs].map((dir) => realDestPath(join(dir, ".claude.json"))));
   const writeUnder = (
     dir: string,
-    recordedHashes: Record<string, string>,
-    inProfile: boolean,
+    filesToWrite: ConfigFile[],
+    profileHashes?: Record<string, string>,
   ): InstallConfigOutcome => {
-    const outcome = installConfigFiles(expandedFiles, dir, {
-      recordedHashes,
+    const outcome = installConfigFiles(filesToWrite, dir, {
+      recordedHashes: opts.recordedHashes,
       force: opts.force,
       ownedKeysFor,
-      handledRealPaths,
-      profileCopy: inProfile,
+      defaultRealPaths,
+      protectedRealPaths,
+      profileHashes,
     });
     for (const relPath of outcome.installed) {
       log.success(`Installed config ${relPath} → ${dir}/${relPath}`);
     }
     for (const skip of outcome.skippedDrift) {
-      log.warn(`Skipped config ${skip.relPath} → ${dir}/${skip.relPath}: ${driftHint(skip, inProfile)}`);
+      log.warn(
+        `Skipped config ${skip.relPath} → ${dir}/${skip.relPath}: ${driftHint(skip, profileHashes !== undefined)}`,
+      );
     }
     return outcome;
   };
 
-  const outcome = writeUnder(rootDir, opts.recordedHashes, false);
+  const outcome = writeUnder(rootDir, expandedFiles);
   for (const skip of skippedMissingVar) {
     log.warn(
       `Skipped config ${skip.relPath} → ${rootDir}/${skip.relPath}: unset environment ` +
@@ -442,33 +491,31 @@ function writeConfigForTarget(
     );
   }
 
-  // The same files reach each extra Claude profile dir, drift-checked per
-  // destination: a profile's hashes are keyed by absolute destination path, which
-  // can never collide with the default root's relPath keys. A destination that
-  // resolves to a file already handled this run (a profile file or directory
-  // symlinked to `~/.claude`'s) is that same file, so it is neither written again
-  // nor reported, and records no hash of its own.
-  const hashes = { ...outcome.hashes };
-  if (target === "claude") {
-    for (const dir of claudeProfileDirs(opts.home, true)) {
-      const recorded: Record<string, string> = {};
-      for (const file of expandedFiles) {
-        const hash = opts.recordedHashes[join(dir, file.relPath)];
-        if (hash !== undefined) {
-          recorded[file.relPath] = hash;
-        }
-      }
-      for (const [relPath, hash] of Object.entries(writeUnder(dir, recorded, true).hashes)) {
-        hashes[join(dir, relPath)] = hash;
+  // When two listed roots physically nest, give a shared destination to the
+  // nearer root so adding a repo file like nested/settings.json cannot replace
+  // the nested profile's settings.json.
+  const profileOwners = new Map<string, string>();
+  for (const dir of claudeProfiles?.dirs ?? []) {
+    for (const file of expandedFiles) {
+      const dest = join(dir, file.relPath);
+      const owner = profileOwners.get(dest);
+      if (owner === undefined || owner.length < dir.length) {
+        profileOwners.set(dest, dir);
       }
     }
   }
+  const profileHashes: Record<string, string> = {};
+  for (const dir of claudeProfiles?.dirs ?? []) {
+    const ownedFiles = expandedFiles.filter((file) => profileOwners.get(join(dir, file.relPath)) === dir);
+    writeUnder(dir, ownedFiles, profileHashes);
+  }
 
   return {
+    claudeProfiles,
     installed: outcome.installed,
     skippedDrift: outcome.skippedDrift,
     skippedMissingVar,
-    hashes,
+    hashes: { ...outcome.hashes, ...profileHashes },
     rootDir,
     hadFiles: files.length > 0,
     ownedKeysFor,
@@ -485,16 +532,17 @@ export interface ConfigPhaseOptions {
   force?: boolean;
   env?: Record<string, string | undefined>;
   machine?: string;
+  /** The tree already loaded and validated for a global install of all targets. */
+  tree?: ConfigTree;
 }
 
 /**
  * Run the config phase for one target inside a global `install` (PRD behaviors 1,
  * 10): load the tree, write this target's config files under `home`, and return
- * the outcome. Deliberately does NOT record state — the caller folds the config
- * hashes into its single state entry AFTER the MCP merge (via
- * {@link finalizeMcpManagedHashes}), so the recorded hash covers the final
- * post-merge content and the next sync sees no self-drift. Recorded hashes come
- * from the global (`path: undefined`) entry, the key `install` writes.
+ * the outcome. The caller records Claude's hashes before the MCP merge and
+ * re-hashes destinations shared with MCPs after merging (via
+ * {@link finalizeMcpManagedHashes}). Recorded hashes come from the global
+ * (`path: undefined`) entry, the key `install` writes.
  *
  * The machine-owned manifest is read here, once per phase: a malformed one throws
  * rather than letting the phase proceed without splice protection and clobber the
@@ -504,25 +552,14 @@ export function configPhase(target: TargetName, options: ConfigPhaseOptions): Co
   const configDir = options.configDir ?? defaultConfigDir();
   const statePath = options.statePath ?? STATE_PATH;
   const env = options.env ?? process.env;
-  const machine = options.machine ?? resolveMachineFrom(statePath).name;
   const machineOwned = loadMachineOwnedFrom(configDir);
-  const tree = loadConfigTreeFrom(configDir, machine);
+  const tree =
+    options.tree ?? loadConfigTreeFrom(configDir, options.machine ?? resolveMachineFrom(statePath).name, [target]);
   const files = tree[target];
-  const rootDir = configRootFor(target, options.home);
 
-  if (files.length === 0) {
-    return {
-      installed: [],
-      skippedDrift: [],
-      skippedMissingVar: [],
-      hashes: {},
-      rootDir,
-      hadFiles: false,
-      ownedKeysFor: (relPath) => machineOwned.ownedKeysFor(target, relPath),
-    };
+  if (files.length > 0) {
+    log.heading(`Installing config to ${target} (global)`);
   }
-
-  log.heading(`Installing config to ${target} (global)`);
   const recordedHashes = findInstallationFrom(statePath, target, true, GLOBAL_PATH)?.configFiles ?? {};
   return writeConfigForTarget(target, files, {
     home: options.home,
@@ -581,7 +618,7 @@ export function configInstall(target?: string, options: ConfigInstallOptions = {
   // must abort every target rather than clobber machine-owned values on the first
   // one (machine-owned PRD behavior 10).
   const machineOwned = loadMachineOwnedFrom(configDir);
-  const tree = loadConfigTreeFrom(configDir, machine);
+  const tree = loadConfigTreeFrom(configDir, machine, targets);
 
   // Loaded lazily: only targets with a written mcp-managed file need the MCP list,
   // so a config-only tree never reads the repo `mcps/` directory.

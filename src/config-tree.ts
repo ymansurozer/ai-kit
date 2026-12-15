@@ -178,9 +178,14 @@ function mergeOverlay(target: TargetName, baseFiles: ConfigFile[], overlayFiles:
  * file sets. When `machine` is given and `config/@<machine>/<target>/` exists,
  * its files deep-merge over the base tree (PRD behavior 5); overlays for any
  * other machine name are ignored. Unknown top-level directory names are warned
- * and skipped. Missing or empty dir → empty sets.
+ * and skipped. Only selected targets are read and validated. Missing or empty
+ * dir → empty sets.
  */
-export function loadConfigTreeFrom(dir: string, machine?: string): ConfigTree {
+export function loadConfigTreeFrom(
+  dir: string,
+  machine?: string,
+  targets: readonly TargetName[] = TARGET_LIST,
+): ConfigTree {
   const tree = emptyTree();
   if (!existsSync(dir)) {
     return tree;
@@ -195,7 +200,7 @@ export function loadConfigTreeFrom(dir: string, machine?: string): ConfigTree {
 
   const overlayRoot = machine ? join(dir, `@${machine}`) : undefined;
 
-  for (const target of TARGET_LIST) {
+  for (const target of targets) {
     const baseFiles: ConfigFile[] = [];
     const baseDir = join(dir, target);
     if (existsSync(baseDir)) {
