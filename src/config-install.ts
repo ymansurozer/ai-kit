@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFile
 import { homedir } from "os";
 import { basename, dirname, join } from "path";
 
-import { claudeProfileDirs } from "./claude-profiles";
+import { claudeProfileDirs, tildePath } from "./claude-profiles";
 import { loadMcps, type McpConfig } from "./config";
 import {
   defaultConfigDir,
@@ -26,12 +26,12 @@ import { mergeOpencodeMcpsGlobal } from "./targets/opencode";
 /** Reason a config destination was skipped: it drifted from the last ai-kit write,
  * it exists but ai-kit has never managed it (adoption case, PRD behavior 8), or —
  * for a file with machine-owned keys — it cannot be parsed, so neither the drift
- * comparison nor the splice can run (machine-owned PRD behavior 12). `unwritable`
- * is a write that failed under `reportWriteErrors`. */
-export type DriftReason = "drifted" | "unmanaged" | "corrupt" | "unwritable";
+ * comparison nor the splice can run (machine-owned PRD behavior 12). `inaccessible`
+ * is a profile copy's destination that failed to read or write (see `profileCopy`). */
+export type DriftReason = "drifted" | "unmanaged" | "corrupt" | "inaccessible";
 
 /** One destination left alone this run, with the reason it was skipped. `detail`
- * carries the parse problem for `corrupt` and the write error for `unwritable`,
+ * carries the parse problem for `corrupt` and the I/O error for `inaccessible`,
  * so the report can name it. */
 export interface SkippedDrift {
   relPath: string;
@@ -56,13 +56,14 @@ export interface InstallConfigFilesOptions {
    * tree's manifest. Defaults to none, which keeps every flow byte-for-byte as it
    * was before machine-owned keys existed. */
   ownedKeysFor?: (relPath: string) => string[];
-  /** Real paths (symlinks resolved) of destinations an earlier call in the same
-   * run already handled. A destination resolving to one of them is left alone and
-   * reported nowhere; every other destination's real path is added. */
+  /** Real paths (symlinks resolved) of destinations handled so far this run. Each
+   * destination's real path is added; see `profileCopy` for who skips on them. */
   handledRealPaths?: Set<string>;
-  /** Report a destination whose write fails as an `unwritable` skip instead of
+  /** The files are an extra Claude profile's copies: a destination resolving to a
+   * path in `handledRealPaths` is left alone and reported nowhere, and one that
+   * fails to read or write is reported as an `inaccessible` skip instead of
    * throwing, so the hashes of the other writes still reach state. */
-  reportWriteErrors?: boolean;
+  profileCopy?: boolean;
 }
 
 const TARGET_NAMES = Object.keys(DESCRIPTORS) as TargetName[];
@@ -199,12 +200,18 @@ export function installConfigFiles(
   const installed: string[] = [];
   const skippedDrift: SkippedDrift[] = [];
   const hashes: Record<string, string> = {};
+  const reportInaccessible = (relPath: string, err: unknown): void => {
+    if (!options.profileCopy) {
+      throw err;
+    }
+    skippedDrift.push({ relPath, reason: "inaccessible", detail: err instanceof Error ? err.message : String(err) });
+  };
 
   for (const file of files) {
     const dest = join(rootDir, file.relPath);
     if (options.handledRealPaths) {
       const real = realDestPath(dest);
-      if (options.handledRealPaths.has(real)) {
+      if (options.profileCopy && options.handledRealPaths.has(real)) {
         continue;
       }
       options.handledRealPaths.add(real);
@@ -239,7 +246,14 @@ export function installConfigFiles(
         }
         // Hash raw bytes so binary destinations compare correctly; for valid UTF-8
         // text this digests the same bytes the string form did.
-        if (sha256(readFileSync(dest)) !== recorded) {
+        let destBytes: Buffer;
+        try {
+          destBytes = readFileSync(dest);
+        } catch (err) {
+          reportInaccessible(file.relPath, err);
+          continue;
+        }
+        if (sha256(destBytes) !== recorded) {
           skippedDrift.push({ relPath: file.relPath, reason: "drifted" });
           continue;
         }
@@ -254,14 +268,7 @@ export function installConfigFiles(
         chmodSync(dest, file.mode);
       }
     } catch (err) {
-      if (!options.reportWriteErrors) {
-        throw err;
-      }
-      skippedDrift.push({
-        relPath: file.relPath,
-        reason: "unwritable",
-        detail: err instanceof Error ? err.message : String(err),
-      });
+      reportInaccessible(file.relPath, err);
       continue;
     }
     // The write may have created the file a symlinked destination points at, which
@@ -359,7 +366,7 @@ function driftHint(skip: SkippedDrift, inProfile: boolean): string {
   if (skip.reason === "unmanaged") {
     return `exists but is not managed by ai-kit — ${recovery}`;
   }
-  if (skip.reason === "unwritable") {
+  if (skip.reason === "inaccessible") {
     return `${skip.detail} — fix the destination, then re-run`;
   }
   return `${skip.detail} — fix or remove the destination file, then re-run (--force will not overwrite it)`;
@@ -420,7 +427,7 @@ function writeConfigForTarget(
       force: opts.force,
       ownedKeysFor,
       handledRealPaths,
-      reportWriteErrors: inProfile,
+      profileCopy: inProfile,
     });
     for (const relPath of outcome.installed) {
       log.success(`Installed config ${relPath} → ${dir}/${relPath}`);
@@ -450,7 +457,12 @@ function writeConfigForTarget(
   const hashes = { ...outcome.hashes };
   if (target === "claude") {
     const profileFiles = expandedFiles.filter((file) => file.relPath !== PROFILE_STATE_FILE);
+    const realRoot = realDestPath(rootDir);
     for (const dir of claudeProfileDirs(opts.home, true)) {
+      if (realDestPath(dir) === realRoot) {
+        log.warn(`Claude profile ${tildePath(dir, opts.home)} is ${tildePath(rootDir, opts.home)} — skipped`);
+        continue;
+      }
       if (profileFiles.length < expandedFiles.length) {
         log.warn(
           `Skipped config ${PROFILE_STATE_FILE} → ${join(dir, PROFILE_STATE_FILE)}: a profile's ` +

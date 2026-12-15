@@ -999,6 +999,52 @@ describe("config install across extra Claude profile dirs", () => {
     expect(readFileSync(join(shared, "CLAUDE.md"), "utf-8")).toBe("# global");
   });
 
+  test("a listed profile dir that resolves to ~/.claude is skipped with a warning: it is the root", () => {
+    const alias = join(home, ".claude-alias");
+    mkdirSync(claudeRoot, { recursive: true });
+    symlinkSync(claudeRoot, alias);
+    saveClaudeProfilesTo(statePath, [alias]);
+    writeConfig("claude/.claude.json", "{}");
+    writeConfig("claude/CLAUDE.md", "# global");
+
+    const output = install();
+
+    expect(output).toContain("Claude profile ~/.claude-alias is ~/.claude — skipped");
+    expect(output).not.toContain(`${alias}/`);
+    expect(readFileSync(join(alias, "CLAUDE.md"), "utf-8")).toBe("# global");
+  });
+
+  test("a profile destination that cannot be read is reported, and the other writes' hashes still persist", () => {
+    writeConfig("claude/CLAUDE.md", "v1");
+    install();
+    // A directory where the managed profile file was.
+    rmSync(join(profile, "CLAUDE.md"));
+    mkdirSync(join(profile, "CLAUDE.md"));
+    writeConfig("claude/CLAUDE.md", "v2");
+
+    expect(install()).toContain(`Skipped config CLAUDE.md → ${profile}/CLAUDE.md`);
+    rmSync(join(profile, "CLAUDE.md"), { recursive: true });
+    writeConfig("claude/CLAUDE.md", "v3");
+    expect(install()).not.toContain("Skipped");
+    expect(readFileSync(join(claudeRoot, "CLAUDE.md"), "utf-8")).toBe("v3");
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("v3");
+  });
+
+  test("two ~/.claude destinations linked to one file this install creates are both written", () => {
+    const shared = join(tmpDir, "shared");
+    mkdirSync(shared);
+    mkdirSync(claudeRoot, { recursive: true });
+    symlinkSync(join(shared, "x.md"), join(claudeRoot, "a.md"));
+    symlinkSync(join(shared, "x.md"), join(claudeRoot, "b.md"));
+    writeConfig("claude/a.md", "a");
+    writeConfig("claude/b.md", "b");
+
+    const output = install({ force: true });
+
+    expect(output).toContain(`Installed config a.md → ${claudeRoot}/a.md`);
+    expect(output).toContain(`Installed config b.md → ${claudeRoot}/b.md`);
+  });
+
   test("another target's files are each written even when one destination links to another", () => {
     writeConfig("codex/config.default.toml", 'model = "base"\n');
     writeConfig("codex/config.toml", 'model = "machine"\n');
