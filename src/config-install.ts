@@ -442,7 +442,8 @@ function writeConfigForTarget(
   const ownedKeysFor = (relPath: string) => opts.machineOwned.ownedKeysFor(target, relPath);
   // Only the claude target fans out to profile dirs, so only it dedupes by real path.
   const handledRealPaths = target === "claude" ? new Set<string>() : undefined;
-  const profileDirs = target === "claude" ? (opts.claudeProfiles ?? claudeProfileDirs(opts.home, true)) : [];
+  const profileDirs =
+    target === "claude" ? (opts.claudeProfiles ?? claudeProfileDirs(opts.home, true, opts.recordedHashes)) : [];
   const protectedRealPaths =
     target === "claude"
       ? new Set([opts.home, ...profileDirs].map((dir) => realDestPath(join(dir, ".claude.json"))))

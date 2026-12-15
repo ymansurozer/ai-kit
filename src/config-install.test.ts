@@ -1063,6 +1063,30 @@ describe("config install across extra Claude profile dirs", () => {
     expect(readFileSync(join(shared, "CLAUDE.md"), "utf-8")).toBe("# global");
   });
 
+  test("an alias listed first cannot displace a managed profile directory", () => {
+    writeConfig("claude/CLAUDE.md", "v1");
+    install();
+
+    const alias = join(home, ".claude-alias");
+    symlinkSync(profile, alias);
+    saveClaudeProfilesTo(statePath, [alias, profile]);
+    writeConfig("claude/CLAUDE.md", "v2");
+
+    const output = install();
+
+    expect(output).toContain(
+      "Claude profile ~/.claude-alias resolves to the same directory as ~/.claude-work — skipped",
+    );
+    expect(output).not.toContain("Skipped config");
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("v2");
+    const state = readStateFrom(statePath);
+    expect(state.installations[0]?.configFiles?.[join(profile, "CLAUDE.md")]).toBe(
+      createHash("sha256").update("v2").digest("hex"),
+    );
+    expect(state.installations[0]?.configFiles?.[join(alias, "CLAUDE.md")]).toBeUndefined();
+    expect(state.claudeProfiles).toEqual([alias, profile]);
+  });
+
   test("a listed profile dir that resolves to ~/.claude gets no second write or report", () => {
     const alias = join(home, ".claude-alias");
     mkdirSync(claudeRoot, { recursive: true });

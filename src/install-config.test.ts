@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, mkdtempSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pathToFileURL } from "url";
@@ -220,6 +220,26 @@ describe("global install config phase", () => {
     expect(existsSync(missing)).toBe(false);
     expect(existsSync(join(profile, "settings.json"))).toBe(true);
     expect(existsSync(join(profile, ".claude.json"))).toBe(true);
+  });
+
+  test("a global Claude install with no profile hashes uses the first path for config and MCPs", () => {
+    const profile = join(homeDir, ".claude-work");
+    const alias = join(homeDir, ".claude-alias");
+    const statePath = statePathFor(homeDir);
+    mkdirSync(profile);
+    symlinkSync(profile, alias);
+    saveClaudeProfilesTo(statePath, [alias, profile]);
+
+    const result = runInstallFrom("claude", { global: true, skills: [], mcps: [mcpName] }, homeDir, configDir);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout.match(/resolves to the same directory/g)).toHaveLength(1);
+    expect(result.stdout).toContain("Claude profile ~/.claude-work resolves to the same directory as ~/.claude-alias");
+    expect(result.stdout).toContain(`Installed MCP ${mcpName} → ~/.claude-alias/.claude.json`);
+    expect(result.stdout).not.toContain(`Installed MCP ${mcpName} → ~/.claude-work/.claude.json`);
+    const hashes = findInstallationFrom(statePath, "claude", true, undefined)?.configFiles;
+    expect(hashes?.[join(alias, "settings.json")]).toBeDefined();
+    expect(hashes?.[join(profile, "settings.json")]).toBeUndefined();
   });
 
   test("install all --global fans config out to every target", () => {
