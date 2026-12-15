@@ -151,6 +151,32 @@ describe("global install config phase", () => {
     expect(existsSync(join(homeDir, ".codex", "config.toml"))).toBe(false);
   });
 
+  test("a banned Claude path blocks all targets before writes, and other targets can install individually", () => {
+    writeConfig("claude/.claude.json", "{}");
+    const options = { global: true, skills: [], mcps: [mcpName] };
+    const all = runInstallFrom("all", options, homeDir, configDir);
+    expect(all.status).not.toBe(0);
+    expect(all.stderr).toContain("Refusing to ship config/claude/.claude.json");
+    expect(existsSync(join(homeDir, ".ai-kit"))).toBe(false);
+    expect(existsSync(join(homeDir, ".claude"))).toBe(false);
+
+    const destinations = [".codex/config.toml", ".pi/agent/settings.json", ".config/opencode/opencode.json"];
+    for (const dest of destinations) {
+      expect(existsSync(join(homeDir, dest))).toBe(false);
+    }
+
+    const selected = run(
+      `import { install } from ${JSON.stringify(installUrl)};
+      for (const target of ["codex", "pi", "opencode"]) install(target, ${JSON.stringify(options)});`,
+      homeDir,
+      configDir,
+    );
+    expect(selected.status).toBe(0);
+    for (const dest of destinations) {
+      expect(existsSync(join(homeDir, dest))).toBe(true);
+    }
+  });
+
   test("install all --global fans config out to every target", () => {
     const result = runInstallFrom("all", { global: true, skills: [], mcps: [mcpName] }, homeDir, configDir);
     expect(result.status).toBe(0);

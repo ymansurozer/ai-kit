@@ -149,6 +149,20 @@ describe("configInstall", () => {
     expect(state.installations[0].target).toBe("claude");
   });
 
+  test("a banned Claude overlay path only blocks installs that include Claude", () => {
+    writeConfig("@laptop/claude/.claude.json", "{}");
+    writeConfig("codex/AGENTS.md", "# codex");
+    const options = { home, configDir, statePath, machine: "laptop" };
+    const dest = join(configRootFor("codex", home), "AGENTS.md");
+
+    expect(() => configInstall("all", options)).toThrow(/Refusing to ship config\/claude\/\.claude\.json/);
+    expect(existsSync(dest)).toBe(false);
+    expect(existsSync(statePath)).toBe(false);
+
+    configInstall("codex", options);
+    expect(readFileSync(dest, "utf-8")).toBe("# codex");
+  });
+
   test(".gitkeep placeholders in the tree are never installed", () => {
     writeConfig("claude/.gitkeep", "");
     writeConfig("codex/.gitkeep", "");

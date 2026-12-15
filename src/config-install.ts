@@ -11,6 +11,7 @@ import {
   expandsPlaceholders,
   loadConfigTreeFrom,
   type ConfigFile,
+  type ConfigTree,
 } from "./config-tree";
 import { log } from "./log";
 import { resolveMachineFrom } from "./machine";
@@ -494,6 +495,8 @@ export interface ConfigPhaseOptions {
   force?: boolean;
   env?: Record<string, string | undefined>;
   machine?: string;
+  /** The tree already loaded and validated for a global install of all targets. */
+  tree?: ConfigTree;
 }
 
 /**
@@ -513,9 +516,9 @@ export function configPhase(target: TargetName, options: ConfigPhaseOptions): Co
   const configDir = options.configDir ?? defaultConfigDir();
   const statePath = options.statePath ?? STATE_PATH;
   const env = options.env ?? process.env;
-  const machine = options.machine ?? resolveMachineFrom(statePath).name;
   const machineOwned = loadMachineOwnedFrom(configDir);
-  const tree = loadConfigTreeFrom(configDir, machine);
+  const tree =
+    options.tree ?? loadConfigTreeFrom(configDir, options.machine ?? resolveMachineFrom(statePath).name, [target]);
   const files = tree[target];
   const rootDir = configRootFor(target, options.home);
 
@@ -590,7 +593,7 @@ export function configInstall(target?: string, options: ConfigInstallOptions = {
   // must abort every target rather than clobber machine-owned values on the first
   // one (machine-owned PRD behavior 10).
   const machineOwned = loadMachineOwnedFrom(configDir);
-  const tree = loadConfigTreeFrom(configDir, machine);
+  const tree = loadConfigTreeFrom(configDir, machine, targets);
 
   // Loaded lazily: only targets with a written mcp-managed file need the MCP list,
   // so a config-only tree never reads the repo `mcps/` directory.

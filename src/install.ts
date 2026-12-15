@@ -3,6 +3,7 @@ import { homedir } from "os";
 import type { Skill, McpConfig } from "./config";
 import { loadSkills, loadMcps } from "./config";
 import { configPhase, finalizeMcpManagedHashes, type ConfigTargetOutcome } from "./config-install";
+import { loadConfigTree, type ConfigTree } from "./config-tree";
 import { log } from "./log";
 import { runMcpSetups } from "./mcp-setup";
 import { pruneMcps, pruneSkills } from "./prune";
@@ -38,7 +39,7 @@ export interface InstallOptions {
 
 /**
  * Warn about requested skill/MCP names that don't exist in the repo exactly
- * once, before the `all` fan-out calls `install()` per target — otherwise each
+ * once, before the `all` fan-out installs each target — otherwise each
  * target re-resolves the same cherry-picked selection and warns again, so one
  * typo would log 4x.
  */
@@ -71,10 +72,11 @@ function warnNotFoundOnce(options: InstallOptions): void {
  */
 export function install(target: string, options: InstallOptions): boolean {
   if (target === "all") {
+    const tree = options.global ? loadConfigTree() : undefined;
     warnNotFoundOnce(options);
     let complete = true;
-    for (const t of Object.keys(TARGETS)) {
-      complete = install(t, { ...options, suppressNotFoundWarnings: true }) && complete;
+    for (const t of Object.keys(TARGETS) as TargetName[]) {
+      complete = installTarget(t, { ...options, suppressNotFoundWarnings: true }, tree) && complete;
     }
     return complete;
   }
@@ -83,6 +85,10 @@ export function install(target: string, options: InstallOptions): boolean {
     throw new Error(`Unknown target: ${target}. Available: ${Object.keys(TARGETS).join(", ")}, all`);
   }
 
+  return installTarget(target as TargetName, options);
+}
+
+function installTarget(target: TargetName, options: InstallOptions, tree?: ConfigTree): boolean {
   const cwd = options.cwd || process.cwd();
 
   // Config phase (global only, PRD behaviors 1, 2, 3, 11): write this target's
@@ -93,7 +99,7 @@ export function install(target: string, options: InstallOptions): boolean {
   // config-only tree still installs.
   let configResult: ConfigTargetOutcome | undefined;
   if (options.global) {
-    configResult = configPhase(target as TargetName, { home: homedir(), force: options.force });
+    configResult = configPhase(target, { home: homedir(), force: options.force, tree });
   }
 
   let skills = loadSkills();
@@ -127,8 +133,7 @@ export function install(target: string, options: InstallOptions): boolean {
     mcps = filtered;
   }
 
-  const t = target as TargetName;
-  const supportsMcps = DESCRIPTORS[t].supportsMcps;
+  const supportsMcps = DESCRIPTORS[target].supportsMcps;
   const installedMcps = supportsMcps ? mcps : [];
 
   log.heading(`Installing to ${target}${options.global ? " (global)" : ""}`);
@@ -196,13 +201,13 @@ export function install(target: string, options: InstallOptions): boolean {
   ];
   const pruneSkillNames = (priorSkills ?? []).filter((n) => !thisRunSkillNames.includes(n));
   const pruneMcpNames = (priorMcps ?? []).filter((n) => !thisRunMcpNames.includes(n));
-  pruneSkills(t, options.global, cwd, home, pruneSkillNames);
-  pruneMcps(t, options.global, cwd, home, pruneMcpNames);
+  pruneSkills(target, options.global, cwd, home, pruneSkillNames);
+  pruneMcps(target, options.global, cwd, home, pruneMcpNames);
 
   // Re-hash mcp-managed destination files the config phase wrote, now that the MCP
   // merge AND the prune above have run, so the recorded hash covers the final
   // content (behavior 10) and a pruned MCP entry does not read back as self-drift.
-  const configFiles = configResult ? finalizeMcpManagedHashes(t, configResult) : undefined;
+  const configFiles = configResult ? finalizeMcpManagedHashes(target, configResult) : undefined;
 
   // Record the SELECTION, not the resolved snapshot: a full install (no --skills/
   // --mcps) records `undefined` so sync re-scans the repo each cycle and picks up
