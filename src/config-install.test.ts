@@ -953,16 +953,15 @@ describe("config install across extra Claude profile dirs", () => {
     expect(install()).not.toContain("Skipped");
   });
 
-  test("a profile's live .claude.json is never written from the config tree, even under --force", () => {
+  test("a tracked .claude.json is refused as banned, and no .claude.json is written anywhere", () => {
     writeConfig("claude/.claude.json", '{"repo":true}');
     writeConfig("claude/CLAUDE.md", "# global");
     writeFileSync(join(profile, ".claude.json"), '{"mcpServers":{"mine":{}}}');
 
-    const output = install({ force: true });
-
-    expect(output).toContain(`Skipped config .claude.json → ${profile}/.claude.json`);
+    expect(() => install({ force: true })).toThrow(/"\.claude\.json" under claude's config is a Claude profile's live/);
+    expect(existsSync(join(claudeRoot, ".claude.json"))).toBe(false);
     expect(readFileSync(join(profile, ".claude.json"), "utf-8")).toBe('{"mcpServers":{"mine":{}}}');
-    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("# global");
+    expect(existsSync(join(profile, "CLAUDE.md"))).toBe(false);
   });
 
   test("a profile destination that cannot be written is reported, and the other writes' hashes still persist", () => {
@@ -999,18 +998,16 @@ describe("config install across extra Claude profile dirs", () => {
     expect(readFileSync(join(shared, "CLAUDE.md"), "utf-8")).toBe("# global");
   });
 
-  test("a listed profile dir that resolves to ~/.claude is skipped with a warning: it is the root", () => {
+  test("a listed profile dir that resolves to ~/.claude gets no second write or report", () => {
     const alias = join(home, ".claude-alias");
     mkdirSync(claudeRoot, { recursive: true });
     symlinkSync(claudeRoot, alias);
     saveClaudeProfilesTo(statePath, [alias]);
-    writeConfig("claude/.claude.json", "{}");
     writeConfig("claude/CLAUDE.md", "# global");
 
     const output = install();
 
-    expect(output).toContain("Claude profile ~/.claude-alias is ~/.claude — skipped");
-    expect(output).not.toContain(`${alias}/`);
+    expect(output).not.toContain(alias);
     expect(readFileSync(join(alias, "CLAUDE.md"), "utf-8")).toBe("# global");
   });
 

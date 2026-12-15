@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFile
 import { homedir } from "os";
 import { basename, dirname, join } from "path";
 
-import { claudeProfileDirs, tildePath } from "./claude-profiles";
+import { claudeProfileDirs } from "./claude-profiles";
 import { loadMcps, type McpConfig } from "./config";
 import {
   defaultConfigDir,
@@ -67,9 +67,6 @@ export interface InstallConfigFilesOptions {
 }
 
 const TARGET_NAMES = Object.keys(DESCRIPTORS) as TargetName[];
-
-/** The file inside a Claude profile dir that holds its MCP servers and settings. */
-const PROFILE_STATE_FILE = ".claude.json";
 
 function sha256(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
@@ -418,11 +415,10 @@ function writeConfigForTarget(
   const handledRealPaths = target === "claude" ? new Set<string>() : undefined;
   const writeUnder = (
     dir: string,
-    dirFiles: ConfigFile[],
     recordedHashes: Record<string, string>,
     inProfile: boolean,
   ): InstallConfigOutcome => {
-    const outcome = installConfigFiles(dirFiles, dir, {
+    const outcome = installConfigFiles(expandedFiles, dir, {
       recordedHashes,
       force: opts.force,
       ownedKeysFor,
@@ -438,7 +434,7 @@ function writeConfigForTarget(
     return outcome;
   };
 
-  const outcome = writeUnder(rootDir, expandedFiles, opts.recordedHashes, false);
+  const outcome = writeUnder(rootDir, opts.recordedHashes, false);
   for (const skip of skippedMissingVar) {
     log.warn(
       `Skipped config ${skip.relPath} → ${rootDir}/${skip.relPath}: unset environment ` +
@@ -451,32 +447,18 @@ function writeConfigForTarget(
   // can never collide with the default root's relPath keys. A destination that
   // resolves to a file already handled this run (a profile file or directory
   // symlinked to `~/.claude`'s) is that same file, so it is neither written again
-  // nor reported, and records no hash of its own. A profile's `.claude.json` is its
-  // live MCP and settings file, the Claude MCP installer's to merge into, so the
-  // config tree never writes it.
+  // nor reported, and records no hash of its own.
   const hashes = { ...outcome.hashes };
   if (target === "claude") {
-    const profileFiles = expandedFiles.filter((file) => file.relPath !== PROFILE_STATE_FILE);
-    const realRoot = realDestPath(rootDir);
     for (const dir of claudeProfileDirs(opts.home, true)) {
-      if (realDestPath(dir) === realRoot) {
-        log.warn(`Claude profile ${tildePath(dir, opts.home)} is ${tildePath(rootDir, opts.home)} — skipped`);
-        continue;
-      }
-      if (profileFiles.length < expandedFiles.length) {
-        log.warn(
-          `Skipped config ${PROFILE_STATE_FILE} → ${join(dir, PROFILE_STATE_FILE)}: a profile's ` +
-            `${PROFILE_STATE_FILE} is managed by the MCP installer, never by config install`,
-        );
-      }
       const recorded: Record<string, string> = {};
-      for (const file of profileFiles) {
+      for (const file of expandedFiles) {
         const hash = opts.recordedHashes[join(dir, file.relPath)];
         if (hash !== undefined) {
           recorded[file.relPath] = hash;
         }
       }
-      for (const [relPath, hash] of Object.entries(writeUnder(dir, profileFiles, recorded, true).hashes)) {
+      for (const [relPath, hash] of Object.entries(writeUnder(dir, recorded, true).hashes)) {
         hashes[join(dir, relPath)] = hash;
       }
     }

@@ -49,8 +49,8 @@ describe("DESCRIPTORS", () => {
     expect(DESCRIPTORS.opencode.mcpManagedFiles).toEqual(["opencode.json"]);
   });
 
-  test("bans Claude's own skill-install output from the config tree", () => {
-    expect(DESCRIPTORS.claude.bannedConfigPaths).toEqual(["skills"]);
+  test("bans Claude's own skill-install output and a profile's live .claude.json from the config tree", () => {
+    expect(DESCRIPTORS.claude.bannedConfigPaths.map((b) => b.path)).toEqual(["skills", ".claude.json"]);
     expect(DESCRIPTORS.codex.bannedConfigPaths).toEqual([]);
     expect(DESCRIPTORS.pi.bannedConfigPaths).toEqual([]);
     expect(DESCRIPTORS.opencode.bannedConfigPaths).toEqual([]);
