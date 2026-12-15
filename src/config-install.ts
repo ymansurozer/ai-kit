@@ -261,9 +261,6 @@ export function installConfigFiles(
     try {
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, content);
-      if (file.mode !== undefined) {
-        chmodSync(dest, file.mode);
-      }
     } catch (err) {
       reportInaccessible(file.relPath, err);
       continue;
@@ -273,6 +270,18 @@ export function installConfigFiles(
     options.handledRealPaths?.add(realDestPath(dest));
     installed.push(file.relPath);
     hashes[file.relPath] = hash;
+
+    if (file.mode !== undefined) {
+      try {
+        chmodSync(dest, file.mode);
+      } catch (err) {
+        if (!options.profileCopy) {
+          throw err;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        log.warn(`Could not set config permissions on ${dest}: ${detail}`);
+      }
+    }
   }
 
   return { installed, skippedDrift, hashes };

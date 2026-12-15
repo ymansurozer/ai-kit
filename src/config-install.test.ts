@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { createHash } from "crypto";
+import * as fs from "fs";
 import {
   existsSync,
   lstatSync,
@@ -979,6 +980,33 @@ describe("config install across extra Claude profile dirs", () => {
     expect(readFileSync(join(claudeRoot, "CLAUDE.md"), "utf-8")).toBe("v2");
     expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("v2");
     expect(readFileSync(join(profile, "agents", "reviewer.md"), "utf-8")).toBe("r1");
+  });
+
+  test("a profile chmod failure is reported separately and the written bytes remain managed", () => {
+    const dest = join(profile, "CLAUDE.md");
+    const chmod = fs.chmodSync;
+    const spy = spyOn(fs, "chmodSync").mockImplementation((path, mode) => {
+      if (path === dest) {
+        throw new Error("chmod denied");
+      }
+      chmod(path, mode);
+    });
+    writeConfig("claude/CLAUDE.md", "v1");
+
+    try {
+      const output = install();
+      expect(output).toContain(`Could not set config permissions on ${dest}: chmod denied`);
+      expect(output).not.toContain("Skipped config");
+      expect(readStateFrom(statePath).installations[0]?.configFiles?.[dest]).toBe(
+        createHash("sha256").update("v1").digest("hex"),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    writeConfig("claude/CLAUDE.md", "v2");
+    expect(install()).not.toContain("Skipped config");
+    expect(readFileSync(dest, "utf-8")).toBe("v2");
   });
 
   test("two profile files linked to one file this install creates are written once", () => {
