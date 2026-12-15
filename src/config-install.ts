@@ -524,11 +524,10 @@ export interface ConfigPhaseOptions {
 /**
  * Run the config phase for one target inside a global `install` (PRD behaviors 1,
  * 10): load the tree, write this target's config files under `home`, and return
- * the outcome. Deliberately does NOT record state — the caller folds the config
- * hashes into its single state entry AFTER the MCP merge (via
- * {@link finalizeMcpManagedHashes}), so the recorded hash covers the final
- * post-merge content and the next sync sees no self-drift. Recorded hashes come
- * from the global (`path: undefined`) entry, the key `install` writes.
+ * the outcome. The caller records Claude's hashes before the MCP merge and
+ * re-hashes destinations shared with MCPs after merging (via
+ * {@link finalizeMcpManagedHashes}). Recorded hashes come from the global
+ * (`path: undefined`) entry, the key `install` writes.
  *
  * The machine-owned manifest is read here, once per phase: a malformed one throws
  * rather than letting the phase proceed without splice protection and clobber the

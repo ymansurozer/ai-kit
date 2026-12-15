@@ -7,6 +7,7 @@ import { join } from "path";
 import { pathToFileURL } from "url";
 
 import { stripOwnedKeys } from "./owned-keys";
+import { findInstallationFrom, saveClaudeProfilesTo, statePathFor } from "./state";
 
 // The config phase rides the main `install` flow only on global installs, and both
 // it and the target installer's MCP merge write under the real home directory. These
@@ -175,6 +176,35 @@ describe("global install config phase", () => {
     for (const dest of destinations) {
       expect(existsSync(join(homeDir, dest))).toBe(true);
     }
+  });
+
+  test("Claude config hashes survive a profile MCP merge failure and allow the retry to update both copies", () => {
+    const profile = join(homeDir, ".claude-work");
+    const statePath = statePathFor(homeDir);
+    const profileSettings = join(profile, "settings.json");
+    const profileMcps = join(profile, ".claude.json");
+    mkdirSync(profile);
+    saveClaudeProfilesTo(statePath, [profile]);
+    writeFileSync(profileMcps, "{ malformed");
+    const options = { global: true, skills: [], mcps: [mcpName] };
+
+    const failed = runInstallFrom("claude", options, homeDir, configDir);
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain(profileMcps);
+    const recorded = findInstallationFrom(statePath, "claude", true, undefined);
+    const hash = createHash("sha256").update('{"model":"opus"}').digest("hex");
+    expect(recorded?.configFiles).toEqual({ "settings.json": hash, [profileSettings]: hash });
+    expect(recorded?.mcps).toEqual([]);
+    expect(recorded?.installedMcps).toBeUndefined();
+
+    writeConfig("claude/settings.json", '{"model":"sonnet"}');
+    writeFileSync(profileMcps, "{}");
+    const retry = runInstallFrom("claude", options, homeDir, configDir);
+    expect(retry.status).toBe(0);
+    expect(retry.stdout).not.toContain("Skipped config");
+    expect(readFileSync(profileSettings, "utf-8")).toBe('{"model":"sonnet"}');
+    expect(readFileSync(join(homeDir, ".claude/settings.json"), "utf-8")).toBe('{"model":"sonnet"}');
+    expect(JSON.parse(readFileSync(profileMcps, "utf-8")).mcpServers[mcpName]).toBeDefined();
   });
 
   test("install all --global fans config out to every target", () => {

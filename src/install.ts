@@ -100,6 +100,19 @@ function installTarget(target: TargetName, options: InstallOptions, tree?: Confi
   let configResult: ConfigTargetOutcome | undefined;
   if (options.global) {
     configResult = configPhase(target, { home: homedir(), force: options.force, tree });
+    if (target === "claude" && Object.keys(configResult.hashes).length > 0) {
+      // Claude config files and MCP state use separate paths. Record the written
+      // config even if the later MCP merge fails on a profile's live state.
+      saveInstallation({
+        target,
+        global: true,
+        config: true,
+        skills: [],
+        mcps: [],
+        configFiles: configResult.hashes,
+        installedAt: new Date().toISOString(),
+      });
+    }
   }
 
   let skills = loadSkills();
