@@ -26,11 +26,13 @@ import { mergeOpencodeMcpsGlobal } from "./targets/opencode";
 /** Reason a config destination was skipped: it drifted from the last ai-kit write,
  * it exists but ai-kit has never managed it (adoption case, PRD behavior 8), or —
  * for a file with machine-owned keys — it cannot be parsed, so neither the drift
- * comparison nor the splice can run (machine-owned PRD behavior 12). */
-export type DriftReason = "drifted" | "unmanaged" | "corrupt";
+ * comparison nor the splice can run (machine-owned PRD behavior 12). `unwritable`
+ * is a write that failed under `reportWriteErrors`. */
+export type DriftReason = "drifted" | "unmanaged" | "corrupt" | "unwritable";
 
 /** One destination left alone this run, with the reason it was skipped. `detail`
- * carries the parse problem for `corrupt`, so the report can name it. */
+ * carries the parse problem for `corrupt` and the write error for `unwritable`,
+ * so the report can name it. */
 export interface SkippedDrift {
   relPath: string;
   reason: DriftReason;
@@ -58,9 +60,15 @@ export interface InstallConfigFilesOptions {
    * run already handled. A destination resolving to one of them is left alone and
    * reported nowhere; every other destination's real path is added. */
   handledRealPaths?: Set<string>;
+  /** Report a destination whose write fails as an `unwritable` skip instead of
+   * throwing, so the hashes of the other writes still reach state. */
+  reportWriteErrors?: boolean;
 }
 
 const TARGET_NAMES = Object.keys(DESCRIPTORS) as TargetName[];
+
+/** The file inside a Claude profile dir that holds its MCP servers and settings. */
+const PROFILE_STATE_FILE = ".claude.json";
 
 function sha256(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
@@ -239,11 +247,26 @@ export function installConfigFiles(
       hash = sha256(content);
     }
 
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, content);
-    if (file.mode !== undefined) {
-      chmodSync(dest, file.mode);
+    try {
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content);
+      if (file.mode !== undefined) {
+        chmodSync(dest, file.mode);
+      }
+    } catch (err) {
+      if (!options.reportWriteErrors) {
+        throw err;
+      }
+      skippedDrift.push({
+        relPath: file.relPath,
+        reason: "unwritable",
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      continue;
     }
+    // The write may have created the file a symlinked destination points at, which
+    // resolves differently now that it exists.
+    options.handledRealPaths?.add(realDestPath(dest));
     installed.push(file.relPath);
     hashes[file.relPath] = hash;
   }
@@ -325,12 +348,19 @@ function resolveMcpSelection(all: McpConfig[], selection: string[] | undefined):
  * (machine-owned PRD behavior 12). Fixing or removing the destination is the only
  * way forward: `--force` deliberately will not overwrite it, since the machine's
  * owned keys cannot be read out of content that does not parse. */
-function driftHint(skip: SkippedDrift): string {
+function driftHint(skip: SkippedDrift, inProfile: boolean): string {
+  // `config capture` reads the default config root, so it can't take in a profile's copy.
+  const recovery = inProfile
+    ? "re-run with --force, or move the edit into the repo's config tree by hand"
+    : "capture it, or re-run with --force";
   if (skip.reason === "drifted") {
-    return "modified since last install — capture it, or re-run with --force";
+    return `modified since last install — ${recovery}`;
   }
   if (skip.reason === "unmanaged") {
-    return "exists but is not managed by ai-kit — capture it, or re-run with --force";
+    return `exists but is not managed by ai-kit — ${recovery}`;
+  }
+  if (skip.reason === "unwritable") {
+    return `${skip.detail} — fix the destination, then re-run`;
   }
   return `${skip.detail} — fix or remove the destination file, then re-run (--force will not overwrite it)`;
 }
@@ -377,24 +407,31 @@ function writeConfigForTarget(
   }
 
   const ownedKeysFor = (relPath: string) => opts.machineOwned.ownedKeysFor(target, relPath);
-  const handledRealPaths = new Set<string>();
-  const writeUnder = (dir: string, recordedHashes: Record<string, string>): InstallConfigOutcome => {
-    const outcome = installConfigFiles(expandedFiles, dir, {
+  // Only the claude target fans out to profile dirs, so only it dedupes by real path.
+  const handledRealPaths = target === "claude" ? new Set<string>() : undefined;
+  const writeUnder = (
+    dir: string,
+    dirFiles: ConfigFile[],
+    recordedHashes: Record<string, string>,
+    inProfile: boolean,
+  ): InstallConfigOutcome => {
+    const outcome = installConfigFiles(dirFiles, dir, {
       recordedHashes,
       force: opts.force,
       ownedKeysFor,
       handledRealPaths,
+      reportWriteErrors: inProfile,
     });
     for (const relPath of outcome.installed) {
       log.success(`Installed config ${relPath} → ${dir}/${relPath}`);
     }
     for (const skip of outcome.skippedDrift) {
-      log.warn(`Skipped config ${skip.relPath} → ${dir}/${skip.relPath}: ${driftHint(skip)}`);
+      log.warn(`Skipped config ${skip.relPath} → ${dir}/${skip.relPath}: ${driftHint(skip, inProfile)}`);
     }
     return outcome;
   };
 
-  const outcome = writeUnder(rootDir, opts.recordedHashes);
+  const outcome = writeUnder(rootDir, expandedFiles, opts.recordedHashes, false);
   for (const skip of skippedMissingVar) {
     log.warn(
       `Skipped config ${skip.relPath} → ${rootDir}/${skip.relPath}: unset environment ` +
@@ -407,18 +444,27 @@ function writeConfigForTarget(
   // can never collide with the default root's relPath keys. A destination that
   // resolves to a file already handled this run (a profile file or directory
   // symlinked to `~/.claude`'s) is that same file, so it is neither written again
-  // nor reported, and records no hash of its own.
+  // nor reported, and records no hash of its own. A profile's `.claude.json` is its
+  // live MCP and settings file, the Claude MCP installer's to merge into, so the
+  // config tree never writes it.
   const hashes = { ...outcome.hashes };
   if (target === "claude") {
+    const profileFiles = expandedFiles.filter((file) => file.relPath !== PROFILE_STATE_FILE);
     for (const dir of claudeProfileDirs(opts.home, true)) {
-      const prefix = dir + "/";
+      if (profileFiles.length < expandedFiles.length) {
+        log.warn(
+          `Skipped config ${PROFILE_STATE_FILE} → ${join(dir, PROFILE_STATE_FILE)}: a profile's ` +
+            `${PROFILE_STATE_FILE} is managed by the MCP installer, never by config install`,
+        );
+      }
       const recorded: Record<string, string> = {};
-      for (const [key, hash] of Object.entries(opts.recordedHashes)) {
-        if (key.startsWith(prefix)) {
-          recorded[key.slice(prefix.length)] = hash;
+      for (const file of profileFiles) {
+        const hash = opts.recordedHashes[join(dir, file.relPath)];
+        if (hash !== undefined) {
+          recorded[file.relPath] = hash;
         }
       }
-      for (const [relPath, hash] of Object.entries(writeUnder(dir, recorded).hashes)) {
+      for (const [relPath, hash] of Object.entries(writeUnder(dir, profileFiles, recorded, true).hashes)) {
         hashes[join(dir, relPath)] = hash;
       }
     }

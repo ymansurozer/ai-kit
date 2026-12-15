@@ -292,7 +292,7 @@ ai-kit config profiles                                     # print it
 ai-kit config profiles --clear                             # empty it
 ```
 
-A listed dir that doesn't exist is skipped with a warning. Each profile's config files are drift-checked on their own, so a hand-edited copy in one profile is skipped there unless `--force`. A profile file or directory symlinked to its `~/.claude` counterpart is the same file: it is written once, through `~/.claude`. Dropping a dir from the list leaves its `.claude.json` and config files with whatever AI Kit last wrote there.
+A listed dir that doesn't exist is skipped with a warning. Each profile's config files are drift-checked on their own, so a hand-edited copy in one profile is skipped there unless `--force`. A profile file or directory symlinked to its `~/.claude` counterpart is the same file: it is written once, through `~/.claude`. A profile's own `.claude.json` holds its MCP servers, so `config install` never writes it. Dropping a dir from the list leaves its `.claude.json` and config files with whatever AI Kit last wrote there.
 
 ### `${VAR}` expansion — resolved at install, not launch
 

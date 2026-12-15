@@ -941,13 +941,83 @@ describe("config install across extra Claude profile dirs", () => {
 
     const output = install();
 
-    expect(output).toContain(`Skipped config CLAUDE.md → ${profile}/CLAUDE.md: modified since last install`);
+    expect(output).toContain(
+      `Skipped config CLAUDE.md → ${profile}/CLAUDE.md: modified since last install — ` +
+        "re-run with --force, or move the edit into the repo's config tree by hand",
+    );
     expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("hand-edited");
     expect(readFileSync(join(claudeRoot, "CLAUDE.md"), "utf-8")).toBe("v2");
 
     install({ force: true });
     expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("v2");
     expect(install()).not.toContain("Skipped");
+  });
+
+  test("a profile's live .claude.json is never written from the config tree, even under --force", () => {
+    writeConfig("claude/.claude.json", '{"repo":true}');
+    writeConfig("claude/CLAUDE.md", "# global");
+    writeFileSync(join(profile, ".claude.json"), '{"mcpServers":{"mine":{}}}');
+
+    const output = install({ force: true });
+
+    expect(output).toContain(`Skipped config .claude.json → ${profile}/.claude.json`);
+    expect(readFileSync(join(profile, ".claude.json"), "utf-8")).toBe('{"mcpServers":{"mine":{}}}');
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("# global");
+  });
+
+  test("a profile destination that cannot be written is reported, and the other writes' hashes still persist", () => {
+    writeConfig("claude/CLAUDE.md", "v1");
+    writeConfig("claude/agents/reviewer.md", "r1");
+    // A regular file where the profile's agents/ directory should be.
+    writeFileSync(join(profile, "agents"), "in the way");
+
+    const output = install();
+
+    expect(output).toContain(`Skipped config agents/reviewer.md → ${profile}/agents/reviewer.md`);
+    rmSync(join(profile, "agents"));
+    writeConfig("claude/CLAUDE.md", "v2");
+    expect(install()).not.toContain("Skipped");
+    expect(readFileSync(join(claudeRoot, "CLAUDE.md"), "utf-8")).toBe("v2");
+    expect(readFileSync(join(profile, "CLAUDE.md"), "utf-8")).toBe("v2");
+    expect(readFileSync(join(profile, "agents", "reviewer.md"), "utf-8")).toBe("r1");
+  });
+
+  test("two profile files linked to one file this install creates are written once", () => {
+    const second = join(home, ".claude-other");
+    const shared = join(tmpDir, "shared");
+    mkdirSync(second);
+    mkdirSync(shared);
+    saveClaudeProfilesTo(statePath, [profile, second]);
+    symlinkSync(join(shared, "CLAUDE.md"), join(profile, "CLAUDE.md"));
+    symlinkSync(join(shared, "CLAUDE.md"), join(second, "CLAUDE.md"));
+    writeConfig("claude/CLAUDE.md", "# global");
+
+    const output = install();
+
+    expect(output).not.toContain("Skipped");
+    expect(output).not.toContain(second);
+    expect(readFileSync(join(shared, "CLAUDE.md"), "utf-8")).toBe("# global");
+  });
+
+  test("another target's files are each written even when one destination links to another", () => {
+    writeConfig("codex/config.default.toml", 'model = "base"\n');
+    writeConfig("codex/config.toml", 'model = "machine"\n');
+    const codexRoot = configRootFor("codex", home);
+    mkdirSync(codexRoot, { recursive: true });
+    writeFileSync(join(codexRoot, "config.default.toml"), "");
+    symlinkSync(join(codexRoot, "config.default.toml"), join(codexRoot, "config.toml"));
+
+    const spy = spyOn(console, "log").mockImplementation(() => {});
+    let output: string;
+    try {
+      configInstall("codex", { home, configDir, statePath, mcps: [], force: true });
+      output = stripVTControlCharacters(spy.mock.calls.map((c) => String(c[0])).join("\n"));
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(output).toContain(`Installed config config.default.toml → ${codexRoot}/config.default.toml`);
+    expect(output).toContain(`Installed config config.toml → ${codexRoot}/config.toml`);
   });
 
   test("the global install's config phase writes the profile copies and returns their hashes", () => {
